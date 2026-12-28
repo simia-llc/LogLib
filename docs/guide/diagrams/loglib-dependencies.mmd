@@ -1,0 +1,9 @@
+flowchart TB
+  App[Log app] --> Inlay[Inlay authenticated bridge]
+  App --> Client[Installed Ferry browser client]
+  Inlay --> Data[LogLib data functions]
+  Data --> Ferry[Ferry source, storage and evidence providers]
+  Data --> BO[Fixed Native services and read-only tables]
+  Client --> Ferry
+  Client --> Reports[Optional Ferry report history]
+  Native[Native C# consumer] --> Parser[LogLib pure parser delegates]

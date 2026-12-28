@@ -1,0 +1,259 @@
+// LogLib retains its authorization and public schemas. Ferry owns native acquisition.
+DataSet EvidenceCall(string plugin, string operation, Dictionary<string, object> selection)
+{
+    var request = new DataSet("FerryRequest");
+    var header = request.Tables.Add("Request");
+    header.Columns.Add("Plugin", typeof(string));
+    header.Columns.Add("PluginOperation", typeof(string));
+    header.Rows.Add(plugin, operation);
+    if (selection != null)
+    {
+        var table = request.Tables.Add("Selection");
+        foreach (var pair in selection)
+            table.Columns.Add(pair.Key, pair.Value.GetType());
+        var row = table.NewRow();
+        foreach (var pair in selection)
+            row[pair.Key] = pair.Value;
+        table.Rows.Add(row);
+    }
+    var response = EfxLib.Ferry.Dispatch("plugin.call", request, "");
+    if (!response.oSuccess)
+    {
+        // Public code from LogLib's documented table; Ferry's own code and its
+        // structured error rows travel with the failure into oErrorData.
+        var error = Failure(PublicCode(response.oErrorCode), response.oErrorMessage);
+        error.Data["LogLib.ProviderCode"] = response.oErrorCode;
+        error.Data["LogLib.Retryable"] = response.oRetryable;
+        error.Data["LogLib.Uncertain"] = response.oUncertain;
+        if (response.oErrorData != null && response.oErrorData.Tables.Count > 0)
+            error.Data["LogLib.ProviderErrors"] = response.oErrorData.Copy();
+        throw error;
+    }
+    if (response.oData == null)
+        throw Failure("DEPENDENCY_UNAVAILABLE", "Ferry evidence returned no typed result.");
+    return response.oData;
+}
+Newtonsoft.Json.Linq.JArray EvidenceRows(DataSet response, string name)
+{
+    var tables = Table(response, "Tables");
+    var selected = tables.AsEnumerable().Where(row => Text(row, "Name") == name).ToArray();
+    if (selected.Length != 1)
+        throw Failure("DEPENDENCY_UNAVAILABLE", "Ferry evidence omitted the selected native table: " + name);
+    int count = Convert.ToInt32(selected[0]["RowCount"], CultureInfo.InvariantCulture);
+    if (count < 0)
+        throw Failure("INTEGRITY_FAILURE", "Invalid evidence row count.");
+    var rows = new Newtonsoft.Json.Linq.JArray();
+    for (int i = 0; i < count; i++)
+        rows.Add(new Newtonsoft.Json.Linq.JObject());
+    foreach (DataRow cell in Table(response, "Cells").Rows)
+    {
+        if (Text(cell, "Table") != name)
+            continue;
+        int index = Convert.ToInt32(cell["Row"], CultureInfo.InvariantCulture);
+        string column = Text(cell, "Column");
+        if (index < 0 || index >= count || ((Newtonsoft.Json.Linq.JObject)rows[index]).Property(column) != null)
+            throw Failure("INTEGRITY_FAILURE", "Invalid or duplicate evidence cell.");
+        rows[index][column] = Convert.ToBoolean(cell["IsNull"], CultureInfo.InvariantCulture)
+            ? Newtonsoft.Json.Linq.JValue.CreateNull()
+            : new Newtonsoft.Json.Linq.JValue(Text(cell, "ValueText"));
+    }
+    // Exact native text is projected into the existing typed LogLib schema below.
+    return rows;
+}
+DataSet EvidenceWindows(bool list, DataSet query)
+{
+    const string plugin = "FerryWindowsEvents/FerryPlugin_WindowsEvents";
+    var selected = new Dictionary<string, object>();
+    if (!list)
+    {
+        Validate(
+            query,
+            new Dictionary<string, string> { { "Query", "WindowsQuery" } },
+            new Dictionary<string, int> { { "Query", 1 } }
+        );
+        var q = Single(query, "Query");
+        selected["Channel"] = Text(q, "Channel");
+        int size = InputInt(q, "MaxRows");
+        Range(size, 1, Int32.MaxValue);
+        selected["PageSize"] = size;
+        selected["Reverse"] = true;
+        foreach (
+            var pair in new[]
+            {
+                Tuple.Create("Provider", "Provider"),
+                Tuple.Create("Text", "Text"),
+                Tuple.Create("FromUtc", "From"),
+                Tuple.Create("ToUtc", "To")
+            }
+        )
+            if (Text(q, pair.Item1).Length > 0)
+                selected[pair.Item2] = Text(q, pair.Item1);
+        foreach (string name in new[] { "Level", "EventId" })
+            if (!q.IsNull(name))
+                selected[name] = InputInt(q, name);
+    }
+    var response = EvidenceCall(plugin, list ? "sources.list" : "query", list ? null : selected);
+    var result = NewSet(list ? "Channels" : "Events", "Platform", "Coverage");
+    result.Tables["Platform"].Rows.Add(true, "Windows (Ferry source host)");
+    if (list)
+    {
+        foreach (DataRow row in Table(response, "Channels").Rows)
+            result.Tables["Channels"].Rows.Add(Text(row, "Channel"));
+        result
+            .Tables["Coverage"]
+            .Rows.Add(
+                "windows",
+                "Channels",
+                "Complete",
+                DBNull.Value,
+                0L,
+                result.Tables["Channels"].Rows.Count,
+                result.Tables["Channels"].Rows.Count,
+                true,
+                DBNull.Value,
+                DBNull.Value,
+                "Ferry channel enumeration; channel read authority is separate."
+            );
+    }
+    else
+    {
+        foreach (DataRow row in Table(response, "Events").Rows)
+        {
+            string recordId = Text(row, "RecordId"),
+                timeText = Text(row, "TimeCreatedText");
+            long id;
+            var utc = OffsetTime(timeText);
+            result
+                .Tables["Events"]
+                .Rows.Add(
+                    Text(row, "Channel"),
+                    Int64.TryParse(recordId, NumberStyles.None, CultureInfo.InvariantCulture, out id)
+                        ? (object)id
+                        : DBNull.Value,
+                    NullText(recordId),
+                    NullText(timeText),
+                    utc.HasValue ? (object)utc.Value : DBNull.Value,
+                    NullText(Text(row, "Provider")),
+                    Convert.ToInt32(row["EventId"], CultureInfo.InvariantCulture),
+                    Text(row, "Xml"),
+                    row.IsNull("Message") ? (object)DBNull.Value : Text(row, "Message"),
+                    Text(row, "MessageStatus")
+                );
+        }
+        foreach (DataRow row in Table(response, "Coverage").Rows)
+        {
+            bool complete = Convert.ToBoolean(row["Complete"], CultureInfo.InvariantCulture);
+            long scanned = Int64.Parse(Text(row, "Scanned"), CultureInfo.InvariantCulture);
+            // The public API 1 coverage count is Int32. Refuse lossy conversion.
+            if (scanned > Int32.MaxValue)
+                throw Failure(
+                    "REPRESENTATION_LIMIT",
+                    "LogLib API 1 scan counts use Int32; use the Ferry evidence contract for this result."
+                );
+            result
+                .Tables["Coverage"]
+                .Rows.Add(
+                    "windows",
+                    "Scan",
+                    complete ? "Complete" : "Partial",
+                    DBNull.Value,
+                    0L,
+                    (int)scanned,
+                    result.Tables["Events"].Rows.Count,
+                    complete,
+                    complete ? (object)DBNull.Value : "Selected page has continuation",
+                    DBNull.Value,
+                    Text(row, "Consistency")
+                );
+        }
+        // Additive typed continuation preserves the native bookmark/binding.
+        var continuation = Table(response, "Coverage").Copy();
+        continuation.TableName = "EventContinuation";
+        result.Tables.Add(continuation);
+    }
+    AddScope(
+        result,
+        "windows",
+        "Ferry native event XML; original EVTX is not acquired. Native source authority and message status retained."
+    );
+    return result;
+}
+DataSet EvidencePosting(string operation, int page, Guid posting, string node, string text)
+{
+    const string plugin = "FerryPostingLogs/FerryPlugin_PostingLogs";
+    if (operation == "headers")
+    {
+        // ListPostingLogs takes a page number only, so API 1 fixes its page shape at 100 headers.
+        // Ferry accepts any positive page size; the size is an operating default (docs/LOGLIB-LIMITS.md).
+        Range(page, 1, Int32.MaxValue);
+        var response = EvidenceCall(
+            plugin,
+            "query",
+            new Dictionary<string, object>
+            {
+                { "Profile", "headers" },
+                { "Page", page },
+                { "PageSize", 100 }
+            }
+        );
+        var result = ProjectNative(EvidenceRows(response, "PeLogViewerList"), "PeLogViewerList", "PostingLogs", 100);
+        AddPage(
+            result,
+            page,
+            100,
+            Convert.ToBoolean(Single(response, "Result")["HasMore"], CultureInfo.InvariantCulture),
+            "Ferry native live header page"
+        );
+        AddScope(result, "posting", "Ferry native service rights; live page and captured subtree are distinct.");
+        return result;
+    }
+    if (posting == Guid.Empty)
+        throw Failure("INVALID_REQUEST", "Choose a posting log.");
+    CheckNodeId(node);
+    var selection = new Dictionary<string, object> { { "PostingId", posting.ToString("D") }, { "NodeId", node } };
+    if (operation == "find")
+    {
+        selection["Profile"] = "find";
+        selection["Text"] = text ?? "";
+    }
+    var data = EvidenceCall(plugin, operation == "find" ? "query" : "details", selection);
+    var output = NewSet("PostingNodes", "Coverage");
+    foreach (DataRow row in Table(data, "Nodes").Rows)
+        output
+            .Tables["PostingNodes"]
+            .Rows.Add(
+                Text(row, "NodeId"),
+                NullText(Text(row, "ParentNodeId")),
+                row.IsNull("HasChildren") ? (object)DBNull.Value : row["HasChildren"],
+                NullText(Text(row, "NodeStatus")),
+                row.IsNull("Data") ? (object)DBNull.Value : Text(row, "Data"),
+                Convert.ToInt32(row["Order"], CultureInfo.InvariantCulture)
+            );
+    var facts = Single(data, "Result");
+    bool complete = operation == "find" || Convert.ToBoolean(facts["ResponseComplete"], CultureInfo.InvariantCulture);
+    output
+        .Tables["Coverage"]
+        .Rows.Add(
+            "posting",
+            "ReturnedTree",
+            complete ? "Complete" : "Partial",
+            DBNull.Value,
+            0L,
+            output.Tables["PostingNodes"].Rows.Count,
+            output.Tables["PostingNodes"].Rows.Count,
+            complete,
+            DBNull.Value,
+            DBNull.Value,
+            "Response completeness does not establish expanded lazy descendants."
+        );
+    var sourceCoverage = data.Tables["Result"].Copy();
+    sourceCoverage.TableName = "PostingCoverage";
+    output.Tables.Add(sourceCoverage);
+    if (operation == "find")
+    {
+        output.Tables.Add(NewTable("Continuation"));
+        output.Tables["Continuation"].Rows.Add(Text(facts, "FoundNodeId"), Text(facts, "NextNodeId"));
+    }
+    AddScope(output, "posting", "Ferry exact posting/node identities and independent found/next continuation.");
+    return output;
+}

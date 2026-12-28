@@ -1,0 +1,349 @@
+// These local functions are embedded unchanged in every native body.
+Exception Failure(string code, string message)
+{
+    var error = new InvalidOperationException(message);
+    error.Data["LogLib.Code"] = code;
+    return error;
+}
+// True when the error carries a boolean flag (for example "LogLib.Uncertain") set to true.
+bool Flag(Exception error, string key)
+{
+    return error.Data[key] is bool && (bool)error.Data[key];
+}
+// Ferry's provider code when the error has one, else LogLib's own code; "" when neither is set.
+string ProviderOrCode(Exception error)
+{
+    return Convert.ToString(error.Data["LogLib.ProviderCode"] ?? error.Data["LogLib.Code"]);
+}
+// One record larger than MaxRecordChars. The public full-model parser stops at it
+// (LIMIT_REACHED); server scans skip it, keep its ordinal and continue the file.
+Exception Oversized(string message)
+{
+    var error = Failure("LIMIT_REACHED", message);
+    error.Data["LogLib.Oversized"] = true;
+    return error;
+}
+bool IsOversized(Exception error)
+{
+    return error.Data["LogLib.Oversized"] is bool;
+}
+// Coverage names the first ten skipped ordinals so its message stays short; the count is
+// always exact. A reporting choice, not a limit on evidence (docs/LOGLIB-LIMITS.md).
+void NoteSkipped(List<int> ordinals, int ordinal)
+{
+    if (ordinals.Count < 10)
+        ordinals.Add(ordinal);
+}
+string SkippedRecordsReason(int count, List<int> ordinals)
+{
+    return count.ToString(CultureInfo.InvariantCulture)
+        + (count == 1 ? " record" : " records")
+        + " larger than MaxRecordChars ("
+        + Limit("MaxRecordChars").ToString("N0", CultureInfo.InvariantCulture)
+        + " characters) skipped at "
+        + (count == ordinals.Count ? "ordinal" + (count == 1 ? " " : "s ") : "first ordinals ")
+        + String.Join(", ", ordinals.Select(x => x.ToString(CultureInfo.InvariantCulture)))
+        + ".";
+}
+// A server scan that read the whole file but skipped oversized records: complete as a
+// parse (deterministic, so it can be reused and saved), partial as evidence.
+bool SkippedRecords(DataRow parseCoverage)
+{
+    return Text(parseCoverage, "Status") == "RecordsSkipped";
+}
+// Ferry codes outside LogLib's public table map to the nearest documented code.
+// ErrorData.ProviderCode always keeps Ferry's original code.
+string PublicCode(string providerCode)
+{
+    switch (providerCode ?? "")
+    {
+        case "ACCESS_DENIED":
+        case "NOT_FOUND":
+        case "INVALID_REQUEST":
+        case "SOURCE_CHANGED":
+        case "RECORD_MODEL_CHANGED":
+        case "LIMIT_REACHED":
+        case "BUSY":
+        case "INTEGRITY_FAILURE":
+        case "DEPENDENCY_UNAVAILABLE":
+        case "PARSE_FAILURE":
+            return providerCode;
+        case "INTEGRITY":
+            return "INTEGRITY_FAILURE";
+        case "SOURCE_UNAVAILABLE":
+        case "PLUGIN_UNAVAILABLE":
+        case "UNSUPPORTED_OPERATION":
+        case "NOT_SUPPORTED":
+            return "DEPENDENCY_UNAVAILABLE";
+        default:
+            return "SOURCE_FAILURE";
+    }
+}
+string Text(DataRow row, string column)
+{
+    return row == null || !row.Table.Columns.Contains(column) || row.IsNull(column)
+        ? ""
+        : Convert.ToString(row[column], CultureInfo.InvariantCulture);
+}
+object NullText(string text)
+{
+    return text == null ? (object)DBNull.Value : text;
+}
+string Digest(byte[] bytes)
+{
+    using (var hash = SHA256.Create())
+        return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+}
+string HashText(string text)
+{
+    return Digest(Encoding.UTF8.GetBytes(text));
+}
+bool ValidHash(string value)
+{
+    return Regex.IsMatch(value ?? "", "^[a-fA-F0-9]{64}$");
+}
+void CheckText(string value, int max, bool required = false)
+{
+    if (value == null || value.Length > max || (required && value.Length == 0))
+        throw Failure("INVALID_REQUEST", "Invalid or oversized text input.");
+}
+void Range(int value, int min, int max)
+{
+    if (value < min || value > max)
+        throw Failure("INVALID_REQUEST", "Input is outside its supported range.");
+}
+int InputInt(DataRow row, string column)
+{
+    object value = row[column];
+    if (value is int)
+        return (int)value;
+    if (
+        value is double
+        && !Double.IsNaN((double)value)
+        && !Double.IsInfinity((double)value)
+        && Math.Truncate((double)value) == (double)value
+        && (double)value >= Int32.MinValue
+        && (double)value <= Int32.MaxValue
+    )
+        return (int)(double)value;
+    int parsedInteger;
+    if (
+        value is string
+        && Regex.IsMatch((string)value, "^[+-]?[0-9]+$")
+        && Int32.TryParse((string)value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out parsedInteger)
+    )
+        return parsedInteger;
+    if (value is long && (long)value >= Int32.MinValue && (long)value <= Int32.MaxValue)
+        return (int)(long)value;
+    if (
+        value is decimal
+        && Decimal.Truncate((decimal)value) == (decimal)value
+        && (decimal)value >= Int32.MinValue
+        && (decimal)value <= Int32.MaxValue
+    )
+        return (int)(decimal)value;
+    throw Failure("INVALID_REQUEST", "Expected a lossless Int32 value: " + column);
+}
+long InputLong(DataRow row, string column)
+{
+    object value = row[column];
+    if (value is long)
+        return (long)value;
+    if (value is int)
+        return (int)value;
+    // IEEE-754 JSON integers outside the safe range can already have rounded before validation. Exact text or Decimal preserves the full Int64 range.
+    if (
+        value is double
+        && !Double.IsNaN((double)value)
+        && !Double.IsInfinity((double)value)
+        && Math.Truncate((double)value) == (double)value
+        && Math.Abs((double)value) <= 9007199254740991d
+    )
+        return (long)(double)value;
+    long parsedInteger;
+    if (
+        value is string
+        && Regex.IsMatch((string)value, "^[+-]?[0-9]+$")
+        && Int64.TryParse((string)value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out parsedInteger)
+    )
+        return parsedInteger;
+    if (
+        value is decimal
+        && Decimal.Truncate((decimal)value) == (decimal)value
+        && (decimal)value >= Int64.MinValue
+        && (decimal)value <= Int64.MaxValue
+    )
+        return (long)(decimal)value;
+    throw Failure("INVALID_REQUEST", "Expected a lossless Int64 value: " + column);
+}
+decimal InputDecimal(DataRow row, string column)
+{
+    object value = row[column];
+    decimal parsed;
+    if (value is decimal)
+        return (decimal)value;
+    string Canonical(string text)
+    {
+        bool negative = text.StartsWith("-");
+        text = text.TrimStart('+', '-');
+        var parts = text.Split('.');
+        string whole = parts[0].TrimStart('0');
+        if (whole.Length == 0)
+            whole = "0";
+        string fraction = parts.Length == 2 ? parts[1].TrimEnd('0') : "";
+        return (negative && (whole != "0" || fraction.Length > 0) ? "-" : "")
+            + whole
+            + (fraction.Length > 0 ? "." + fraction : "");
+    }
+    if (
+        value is string
+        && Regex.IsMatch((string)value, "^[+-]?[0-9]+(?:\\.[0-9]+)?$")
+        && Decimal.TryParse(
+            (string)value,
+            NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture,
+            out parsed
+        )
+        && Canonical((string)value) == Canonical(parsed.ToString(CultureInfo.InvariantCulture))
+    )
+        return parsed;
+    throw Failure("INVALID_REQUEST", "Decimal JSON criteria must use exact invariant text: " + column);
+}
+DataTable Table(DataSet set, string name)
+{
+    if (set == null || !set.Tables.Contains(name))
+        throw Failure("INVALID_REQUEST", "Missing table: " + name);
+    return set.Tables[name];
+}
+DataRow Single(DataSet set, string name)
+{
+    var table = Table(set, name);
+    if (table.Rows.Count != 1 || table.Rows[0].RowState == DataRowState.Deleted)
+        throw Failure("INVALID_REQUEST", "Expected one row: " + name);
+    return table.Rows[0];
+}
+long EncodedSize(DataSet set)
+{
+    // Count encoded schema/data without retaining a full source or output serialization.
+    using (var stream = new MemoryStream())
+    {
+        set.WriteXml(stream, XmlWriteMode.WriteSchema);
+        return stream.Length;
+    }
+}
+void Validate(DataSet set, Dictionary<string, string> shapes, Dictionary<string, int> maxima)
+{
+    if (set == null)
+        throw Failure("INVALID_REQUEST", "A typed DataSet is required.");
+    long estimated = 0;
+    foreach (DataTable table in set.Tables)
+    {
+        if (!shapes.ContainsKey(table.TableName))
+            throw Failure("INVALID_REQUEST", "Unknown request table: " + table.TableName);
+        var expected = NewTable(shapes[table.TableName]);
+        if (table.Columns.Count != expected.Columns.Count || table.Rows.Count > maxima[table.TableName])
+            throw Failure("INVALID_REQUEST", "Invalid request cardinality/schema.");
+        foreach (DataColumn column in table.Columns)
+        {
+            if (!expected.Columns.Contains(column.ColumnName))
+                throw Failure("INVALID_REQUEST", "Unknown column: " + column.ColumnName);
+            var specification = expected.Columns[column.ColumnName];
+            bool unknownNullType =
+                specification.AllowDBNull
+                && column.DataType == typeof(string)
+                && table.Rows.Cast<DataRow>().All(x => x.RowState != DataRowState.Deleted && x.IsNull(column));
+            bool widenedInteger =
+                (specification.DataType == typeof(int) || specification.DataType == typeof(long))
+                && new[] { typeof(int), typeof(long), typeof(decimal), typeof(double), typeof(string) }.Contains(
+                    column.DataType
+                );
+            bool decimalText = specification.DataType == typeof(decimal) && column.DataType == typeof(string);
+            if (specification.DataType != column.DataType && !unknownNullType && !widenedInteger && !decimalText)
+                throw Failure("INVALID_REQUEST", "Invalid column: " + column.ColumnName);
+        }
+        foreach (DataRow row in table.Rows)
+        {
+            if (row.RowState == DataRowState.Deleted)
+                throw Failure("INVALID_REQUEST", "Deleted request rows are invalid.");
+            foreach (DataColumn column in table.Columns)
+            {
+                if (row.IsNull(column) && !expected.Columns[column.ColumnName].AllowDBNull)
+                    throw Failure("INVALID_REQUEST", "Missing required value: " + column.ColumnName);
+                if (!row.IsNull(column) && expected.Columns[column.ColumnName].DataType == typeof(int))
+                    InputInt(row, column.ColumnName);
+                if (!row.IsNull(column) && expected.Columns[column.ColumnName].DataType == typeof(long))
+                    InputLong(row, column.ColumnName);
+                if (!row.IsNull(column) && expected.Columns[column.ColumnName].DataType == typeof(decimal))
+                    InputDecimal(row, column.ColumnName);
+                if (column.DataType == typeof(string) && !row.IsNull(column))
+                {
+                    var value = (string)row[column];
+                    // No per-field cap: MaxRequestBytes below bounds the whole request.
+                    estimated += Encoding.UTF8.GetByteCount(value) + 128;
+                }
+                else
+                    estimated += 64;
+                if (estimated > Limit("MaxRequestBytes"))
+                    throw Failure("INVALID_REQUEST", "Request exceeds byte budget.");
+            }
+        }
+    }
+    if (EncodedSize(set) > Limit("MaxRequestBytes"))
+        throw Failure("INVALID_REQUEST", "Request exceeds serialized byte budget.");
+}
+void ResponseBound(DataSet set)
+{
+    if (EncodedSize(set) > Limit("MaxResponseBytes"))
+        throw Failure(
+            "LIMIT_REACHED",
+            "Combined response exceeds the "
+                + (Limit("MaxResponseBytes") / 1048576)
+                + " MiB serialized budget; narrow the query."
+        );
+}
+DateTime? OffsetTime(string value)
+{
+    if (String.IsNullOrEmpty(value))
+        return null;
+    if (!Regex.IsMatch(value, "(?:Z|[+-][0-9]{2}:[0-9]{2})$", RegexOptions.IgnoreCase))
+        return null;
+    DateTimeOffset parsed;
+    return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed)
+        ? (DateTime?)parsed.UtcDateTime
+        : null;
+}
+string SourceId(string plugin, string folder, string path)
+{
+    // Length framing avoids delimiter collisions and preserves provider case rules.
+    return HashText(plugin.Length + ":" + plugin + folder.Length + ":" + folder + path.Length + ":" + path);
+}
+void Location(string plugin, string folder, string path, bool file)
+{
+    if (plugin != "FerryFileTransfer/FerryPlugin_FileTransfer" && plugin != "FerrySandbox/FerryPlugin_SandboxFolder")
+        throw Failure("INVALID_REQUEST", "Unsupported file provider.");
+    // No length caps. The folder must be one of Ferry's root names (the regex below, then Ferry's
+    // own check). Path length is governed by Ferry and the file system on root + path, which
+    // LogLib cannot see. CheckText refuses null, an empty folder and an empty file path.
+    CheckText(folder, Int32.MaxValue, true);
+    CheckText(path, Int32.MaxValue, file);
+    if (
+        !Regex.IsMatch(folder, "^[A-Za-z][A-Za-z0-9]*$")
+        || path.StartsWith("/")
+        || path.StartsWith("#")
+        || path.Contains("\\")
+        || path.Contains(":")
+        || path.Any(Char.IsControl)
+    )
+        throw Failure("INVALID_REQUEST", "Invalid logical folder or relative path.");
+    if (path.Length > 0 && path.Split('/').Any(x => x.Length == 0 || x == "." || x == ".."))
+        throw Failure("INVALID_REQUEST", "Noncanonical relative path.");
+    if (
+        file
+        && !Regex.IsMatch(
+            path.Split('/').Last(),
+            "^ServerLog-.*\\.txt$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant
+        )
+    )
+        throw Failure("INVALID_REQUEST", "Choose a ServerLog-*.txt file.");
+}

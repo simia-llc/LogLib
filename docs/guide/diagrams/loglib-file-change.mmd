@@ -1,0 +1,11 @@
+flowchart TD
+  Saved["Reuse accepted memory/UserData snapshot"] --> Available{"Available and within sliding window?"}
+  Available -->|Yes| Pinned["Continue the pinned operation"]
+  Available -->|No| Read["Recover current source through Ferry"] --> Same{"Full file hash still matches?"}
+  Same -->|Yes| Pinned["Continue the pinned operation"]
+  Same -->|No| Detail{"Selected-record detail request?"}
+  Detail -->|No| Refresh["Refuse pinned read; offer deliberate refresh"]
+  Detail -->|Yes| Exact{"Same ordinal and complete RecordHash?"}
+  Exact -->|No| Refuse["Refuse changed or missing selected record"]
+  Exact -->|Yes| Show["Show current verified detail; disclose file change"]
+  Show --> Keep["Keep original search snapshot for paging and downloads"]

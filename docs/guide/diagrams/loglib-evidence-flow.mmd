@@ -1,0 +1,12 @@
+flowchart TD
+  Open["Open accepted snapshot"] --> Memory{"Memory hit?"}
+  Memory -->|Yes| Query["Search or selected detail"]
+  Memory -->|No| Disk{"Complete saved expansion?"}
+  Disk -->|Yes| Window["Read required saved container/window"] --> Query
+  Disk -->|No| Raw{"Accepted source saved?"}
+  Raw -->|Yes| Parse["Complete search-first parse"]
+  Raw -->|No| Original["Acquire original through Ferry"] --> Parse
+  Refresh["Explicit Refresh"] --> Original
+  Parse --> Commit["Publish source/data, then manifest"] --> Query
+  Query --> Touch["Renew ten-minute sliding window"]
+  Idle["Expired cache + later cache activity"] --> Cleanup["Lazy owned cleanup; active-reader coordination"]

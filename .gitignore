@@ -1,0 +1,14 @@
+# Receiving-environment target (copy target.example.json to create it)
+LogLib/contracts/target.json
+
+# Optional private term lists for the release scan (tools/local-list.mjs)
+.local/
+
+# Build and test output
+LogLib/generated/
+LogLib/release/
+LogLib/evidence/
+**/bin/
+**/obj/
+__pycache__/
+node_modules/

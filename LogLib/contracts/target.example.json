@@ -1,0 +1,12 @@
+{
+  "environmentId": "example-dev",
+  "environment": "EXAMPLE",
+  "company": "EXAMPLECO",
+  "owner": "LIBOWNER",
+  "exportVersion": "5.2.100",
+  "epicorVersion": "5.2.100",
+  "libraryId": "LogLib",
+  "globalId": "00000000-0000-0000-0000-000000000000",
+  "metadataEvidence": "Example only. Copy to target.json and fill in your receiving environment.",
+  "nativeQualified": false
+}

@@ -1,0 +1,297 @@
+string NativeWhere(DataSet query, string source, string company)
+{
+    var specifications = NativeFilters();
+    if (!specifications.ContainsKey(source))
+        throw Failure("INVALID_REQUEST", "Unsupported native source.");
+    var shapes = new Dictionary<string, string>
+    {
+        { "Query", source == "change" ? "ChangeQuery" : "NativeQuery" },
+        { "Filters", "Filters" }
+    };
+    // No practical cap on filter rows: each row is an AND-ed clause on an allowlisted field and
+    // type, and Validate bounds the whole request by MaxRequestBytes.
+    var max = new Dictionary<string, int> { { "Query", 1 }, { "Filters", Int32.MaxValue } };
+    if (source == "task-messages" || source == "calls" || source == "change")
+    {
+        shapes.Add(
+            "RecordKeys",
+            source == "task-messages" ? "TaskKeys"
+                : source == "calls" ? "CallKeys"
+                : "ChangeKeys"
+        );
+        max.Add("RecordKeys", 1);
+    }
+    Validate(query, shapes, max);
+    // Values and search text are escaped and quoted, so their length has no safety role: they
+    // take no length cap (Int32.MaxValue), only CheckText's null check. MaxRequestBytes bounds
+    // the request.
+    string Literal(string value)
+    {
+        CheckText(value, Int32.MaxValue);
+        return "'" + value.Replace("'", "''") + "'";
+    }
+    var clauses = new List<string>();
+    // Native BOs retain their own authority. Add company where the source actually has Company.
+    if (new[] { "audit", "tasks", "tracking", "email", "calls", "alerts", "alert-errors", "change" }.Contains(source))
+        clauses.Add("Company = " + Literal(company));
+    string needle =
+        query.Tables.Contains("Query") && query.Tables["Query"].Rows.Count == 1
+            ? Text(query.Tables["Query"].Rows[0], "Text")
+            : "";
+    CheckText(needle, Int32.MaxValue);
+    var fields = NativeSearch(source);
+    if (needle.Length > 0)
+    {
+        if (fields.Length == 0)
+            throw Failure("INVALID_REQUEST", "Source does not support text search.");
+        // The pattern as the database sees it; refuse it here rather than fail inside GetList.
+        // Not for "change": QueryChangeHistory only validates with this where text and searches
+        // through Entity Framework, which sends the text as a parameter (1 MiB accepted on
+        // Kinetic 2024.2, 2026-11-25). QueryRecords has no change source.
+        string pattern = needle.Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]");
+        if (source != "change" && pattern.Length + 2 > Limit("MaxSearchPatternChars"))
+            throw Failure(
+                "INVALID_REQUEST",
+                "Search text is too long: the database matches at most "
+                    + Limit("MaxSearchPatternChars").ToString("N0", CultureInfo.InvariantCulture)
+                    + " characters, counting each [, % and _ as three."
+            );
+        string escaped = pattern.Replace("'", "''");
+        clauses.Add("(" + String.Join(" OR ", fields.Select(x => x + " LIKE '%" + escaped + "%'")) + ")");
+    }
+    if (query.Tables.Contains("Filters"))
+        foreach (DataRow filter in query.Tables["Filters"].Rows)
+        {
+            string field = Text(filter, "Field"),
+                op = Text(filter, "Operator"),
+                type = Text(filter, "ValueType"),
+                value = Text(filter, "ValueText");
+            CheckText(value, Int32.MaxValue);
+            if (!specifications[source].ContainsKey(field) || specifications[source][field] != type)
+                throw Failure("INVALID_REQUEST", "Unsupported filter field/type.");
+            string comparison = "=",
+                literal;
+            if (type == "DateTime")
+            {
+                if (op != "from" && op != "to")
+                    throw Failure("INVALID_REQUEST", "Date filters require from/to.");
+                DateTime native;
+                if (
+                    Regex.IsMatch(value, "(?:Z|[+-][0-9]{2}:[0-9]{2})$", RegexOptions.IgnoreCase)
+                    || !DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out native)
+                )
+                    throw Failure(
+                        "INVALID_REQUEST",
+                        "Native date filters require invariant calendar time without an invented timezone."
+                    );
+                literal = "'" + native.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture) + "'";
+                comparison = op == "from" ? ">=" : "<=";
+            }
+            else
+            {
+                if (op != "eq")
+                    throw Failure("INVALID_REQUEST", "Only exact scalar filters are supported.");
+                if (type == "String")
+                    literal = Literal(value);
+                else if (type == "Int32")
+                {
+                    int number;
+                    if (
+                        !Int32.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out number)
+                        || number < 0
+                    )
+                        throw Failure("INVALID_REQUEST", "Invalid numeric filter.");
+                    literal = number.ToString(CultureInfo.InvariantCulture);
+                }
+                else if (type == "Boolean")
+                {
+                    bool boolean;
+                    if (!Boolean.TryParse(value, out boolean))
+                        throw Failure("INVALID_REQUEST", "Invalid Boolean filter.");
+                    literal = boolean ? "true" : "false";
+                }
+                else
+                    throw Failure("INVALID_REQUEST", "Unsupported filter type.");
+            }
+            clauses.Add(field + " " + comparison + " " + literal);
+        }
+    if (source == "task-messages")
+    {
+        var keys = Single(query, "RecordKeys");
+        Range(InputInt(keys, "TaskNum"), 1, Int32.MaxValue);
+        clauses.Add("SysTaskNum = " + keys["TaskNum"]);
+    }
+    if (
+        (source == "calls" || source == "change")
+        && query.Tables.Contains("RecordKeys")
+        && query.Tables["RecordKeys"].Rows.Count > 0
+    )
+        foreach (DataColumn field in query.Tables["RecordKeys"].Columns)
+            clauses.Add(field.ColumnName + " = " + Literal(Text(Single(query, "RecordKeys"), field.ColumnName)));
+    if (source == "change" && query.Tables.Contains("Query") && query.Tables["Query"].Rows.Count == 1)
+    {
+        string table = Text(query.Tables["Query"].Rows[0], "Table");
+        // SQL Server identifiers are at most 128 characters (Microsoft, "Database identifiers").
+        if (table.Length > 0 && !Regex.IsMatch(table, "^[A-Za-z][A-Za-z0-9_]{0,127}$"))
+            throw Failure("INVALID_REQUEST", "Invalid table identifier.");
+        if (table.Length > 0)
+            clauses.Add("TableName = " + Literal(table));
+    }
+    string order = NativeOrder(source);
+    return String.Join(" AND ", clauses) + (order.Length > 0 ? " " + order : "");
+}
+// History sources page newest first. Native GetList where clauses accept trailing
+// "BY <field> [DESCENDING]" terms. The last term is a unique key, so absolute pages stay
+// stable. SQL Server sorts a null date last in descending order. Definition
+// sources (tracking, alerts) and one task's messages keep the service's own order.
+string NativeOrder(string source)
+{
+    switch (source)
+    {
+        case "tasks":
+            return "BY StartedOn DESCENDING BY SysTaskNum DESCENDING";
+        case "audit":
+            return "BY LastActivityOn DESCENDING BY ActivitySeq DESCENDING BY SysRowID";
+        case "email":
+            return "BY SentOn DESCENDING BY LogNum DESCENDING";
+        case "alert-errors":
+            return "BY SentDate DESCENDING BY SentTime DESCENDING BY ErrLogNum DESCENDING BY SysRowID";
+        case "calls":
+            return "BY OrigDate DESCENDING BY OrigTime DESCENDING BY SysRowID";
+        default:
+            return "";
+    }
+}
+string NativeOrdering(string source)
+{
+    switch (source)
+    {
+        case "tasks":
+            return "Newest first: StartedOn descending, then SysTaskNum descending; native live page, not a transaction snapshot";
+        case "audit":
+            return "Newest first: LastActivityOn descending, then ActivitySeq descending, SysRowID tie key; native live page, not a transaction snapshot";
+        case "email":
+            return "Newest first: SentOn descending, then LogNum descending; native live page, not a transaction snapshot";
+        case "alert-errors":
+            return "Newest first: SentDate and SentTime descending, then ErrLogNum descending, SysRowID tie key; native live page, not a transaction snapshot";
+        case "calls":
+            return "Newest first: OrigDate and OrigTime descending, SysRowID tie key; native live page, not a transaction snapshot";
+        default:
+            return "Native live page; not a transaction snapshot";
+    }
+}
+void CheckNodeId(string node)
+{
+    long number;
+    if (
+        !Int64.TryParse(node, NumberStyles.None, CultureInfo.InvariantCulture, out number)
+        || number < 0
+        || number.ToString(CultureInfo.InvariantCulture) != node
+    )
+        throw Failure("INVALID_REQUEST", "Posting node ID must be canonical nonnegative Int64 text.");
+}
+DataSet ProjectNative(Newtonsoft.Json.Linq.JToken data, string sourceTable, string targetTable, int maxRows)
+{
+    var output = NewSet(targetTable, "Coverage");
+    var array = data as Newtonsoft.Json.Linq.JArray ?? data[sourceTable] as Newtonsoft.Json.Linq.JArray;
+    if (array == null)
+        throw Failure("DEPENDENCY_UNAVAILABLE", "Native tableset schema does not contain " + sourceTable + ".");
+    int count = 0;
+    bool limited = false;
+    foreach (Newtonsoft.Json.Linq.JObject item in array)
+    {
+        if (output.Tables[targetTable].Rows.Count == maxRows)
+        {
+            limited = true;
+            break;
+        }
+        var row = output.Tables[targetTable].NewRow();
+        foreach (DataColumn column in row.Table.Columns)
+        {
+            string name = column.ColumnName;
+            if (
+                name.EndsWith("Text", StringComparison.Ordinal)
+                && row.Table.Columns.Contains(name.Substring(0, name.Length - 4))
+                && new[] { typeof(long), typeof(decimal) }.Contains(
+                    row.Table.Columns[name.Substring(0, name.Length - 4)].DataType
+                )
+            )
+                name = name.Substring(0, name.Length - 4);
+            var token = item[name];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null)
+            {
+                if (!column.AllowDBNull)
+                    throw Failure(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "Missing required native field: " + sourceTable + "." + name
+                    );
+                row[column] = DBNull.Value;
+                continue;
+            }
+            try
+            {
+                // Db rowversion uses eight big-endian bytes; BO tablesets use
+                // an unsigned integer. Keep exact text even above Int64 range.
+                if (name == "SysRevID" && targetTable == "ChgLog")
+                {
+                    ulong revision;
+                    if (token.Type == Newtonsoft.Json.Linq.JTokenType.Bytes)
+                    {
+                        var revisionBytes = token.ToObject<byte[]>();
+                        if (revisionBytes.Length != 8)
+                            throw new FormatException("Invalid rowversion length.");
+                        revision = 0;
+                        foreach (byte part in revisionBytes)
+                            revision = (revision << 8) | part;
+                    }
+                    else
+                        revision = UInt64.Parse(token.ToString(), NumberStyles.None, CultureInfo.InvariantCulture);
+                    row[column] =
+                        column.DataType == typeof(string) ? (object)revision.ToString(CultureInfo.InvariantCulture)
+                        : revision <= Int64.MaxValue ? (object)(long)revision
+                        : DBNull.Value;
+                }
+                else
+                    row[column] =
+                        column.DataType == typeof(string)
+                            ? (object)
+                                Convert.ToString(
+                                    ((Newtonsoft.Json.Linq.JValue)token).Value,
+                                    CultureInfo.InvariantCulture
+                                )
+                            : token.ToObject(column.DataType);
+            }
+            catch (Exception)
+            {
+                throw Failure("DEPENDENCY_UNAVAILABLE", "Native field type mismatch: " + name);
+            }
+        }
+        output.Tables[targetTable].Rows.Add(row);
+        count++;
+        // Reserve space for coverage, paging, scope and the remote error envelope.
+        if (EncodedSize(output) > Limit("MaxResponseBytes") - 65536)
+        {
+            output.Tables[targetTable].Rows.Remove(row);
+            limited = true;
+            break;
+        }
+    }
+    bool complete = !limited && count == array.Count;
+    output
+        .Tables["Coverage"]
+        .Rows.Add(
+            targetTable,
+            "Projection",
+            complete ? "Complete" : "Partial",
+            DBNull.Value,
+            0L,
+            count,
+            output.Tables[targetTable].Rows.Count,
+            complete,
+            complete ? (object)DBNull.Value : "Rows/response budget",
+            DBNull.Value,
+            "Typed native projection; service may allocate related tables before this bound."
+        );
+    ResponseBound(output);
+    return output;
+}

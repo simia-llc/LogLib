@@ -1,0 +1,390 @@
+// Internal search-first parser. Public ParseFile remains the full-model contract.
+// Canonical record XML is retained for lazy detail; no byte-offset guesses.
+DataSet ParseSearchBatched(TextReader input, DataSet options, Func<DataSet, bool> consume)
+{
+    var opt = Single(options, "ParseOptions");
+    string source = Text(opt, "SourceId"),
+        file = Text(opt, "FileName"),
+        hash = Text(opt, "SourceContentSha256");
+    var model = ExpansionModel();
+    model.Tables["Schema"].Rows.Add(1, "loglib.record.v1", false);
+    model.Tables["File"].Rows.Add(source, file, hash.Length == 0 ? (object)DBNull.Value : hash, 0L);
+    int ordinal = 0,
+        allNodes = 0,
+        skipped = 0;
+    long working = 4096;
+    string status = "Complete",
+        reason = "";
+    bool dispatching = false;
+    var skippedOrdinals = new List<int>();
+    bool Flush()
+    {
+        if (model.Tables["Records"].Rows.Count == 0)
+            return true;
+        Single(model, "Schema")["Complete"] = true;
+        model.Tables["ParseCoverage"].Rows.Clear();
+        model
+            .Tables["ParseCoverage"]
+            .Rows.Add(true, ordinal, allNodes, "Batch", "Completed records; file scan continues.");
+        dispatching = true;
+        bool more = consume(model);
+        dispatching = false;
+        foreach (DataTable table in model.Tables)
+            if (table.TableName != "Schema" && table.TableName != "File")
+                table.Rows.Clear();
+        working = 4096;
+        return more;
+    }
+    var settings = new XmlReaderSettings
+    {
+        ConformanceLevel = ConformanceLevel.Fragment,
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+        IgnoreWhitespace = false,
+        IgnoreComments = false,
+        IgnoreProcessingInstructions = false,
+        CloseInput = false,
+        MaxCharactersFromEntities = 1024
+    };
+    using (var records = ServerRecordFragments(input, settings, (int)Limit("MaxRecordChars"), true).GetEnumerator())
+    {
+        try
+        {
+            while (records.MoveNext())
+            {
+                if (records.Current.Item2)
+                {
+                    ordinal++;
+                    skipped++;
+                    NoteSkipped(skippedOrdinals, ordinal);
+                    continue;
+                }
+                using (var reader = XmlReader.Create(new StringReader(records.Current.Item1), settings))
+                {
+                    reader.Read();
+                    if (ordinal == Int32.MaxValue)
+                        throw Failure("LIMIT_REACHED", "Record count representation reached.");
+                    int current = ordinal + 1,
+                        nodeId = 0,
+                        chars = 0,
+                        baqs = 0,
+                        bpms = 0;
+                    var stack = new Stack<int>();
+                    var elements = new List<Tuple<int, int, string, Dictionary<string, string>, StringBuilder>>();
+                    var byId =
+                        new Dictionary<int, Tuple<int, int, string, Dictionary<string, string>, StringBuilder>>();
+                    var values = new HashSet<string>(StringComparer.Ordinal);
+                    var xml = new StringBuilder();
+                    // An oversized record keeps its ordinal and is skipped; disposing the subtree
+                    // reader moves past its end element, so the scan continues with the next record.
+                    bool oversized = false;
+                    int nodesBefore = allNodes;
+                    try
+                    {
+                        using (
+                            var writer = XmlWriter.Create(
+                                xml,
+                                new XmlWriterSettings
+                                {
+                                    ConformanceLevel = ConformanceLevel.Fragment,
+                                    OmitXmlDeclaration = true,
+                                    Indent = false,
+                                    NewLineHandling = NewLineHandling.None
+                                }
+                            )
+                        )
+                        using (var record = reader.ReadSubtree())
+                        {
+                            string Value()
+                            {
+                                if (!record.CanReadValueChunk)
+                                {
+                                    string value = record.Value;
+                                    chars += value.Length;
+                                    if (chars > Limit("MaxRecordChars"))
+                                        throw Oversized("Record character limit reached.");
+                                    return value;
+                                }
+                                var text = new StringBuilder();
+                                var buffer = new char[4096];
+                                int count;
+                                while ((count = record.ReadValueChunk(buffer, 0, buffer.Length)) != 0)
+                                {
+                                    chars += count;
+                                    if (chars > Limit("MaxRecordChars"))
+                                        throw Oversized("Record character limit reached.");
+                                    text.Append(buffer, 0, count);
+                                }
+                                return text.ToString();
+                            }
+                            while (record.Read())
+                            {
+                                if (record.Depth >= Limit("MaxDepth"))
+                                    throw Failure("LIMIT_REACHED", "XML depth limit reached.");
+                                if (record.NodeType == XmlNodeType.EndElement)
+                                {
+                                    writer.WriteFullEndElement();
+                                    stack.Pop();
+                                    continue;
+                                }
+                                allNodes = checked(allNodes + 1);
+                                int id = ++nodeId,
+                                    parent = stack.Count == 0 ? 0 : stack.Peek();
+                                if (record.NodeType == XmlNodeType.Element)
+                                {
+                                    bool empty = record.IsEmptyElement;
+                                    string local = record.LocalName;
+                                    chars += record.Name.Length;
+                                    if (chars > Limit("MaxRecordChars"))
+                                        throw Oversized("Record character limit reached.");
+                                    if (record.AttributeCount > Limit("MaxAttributes"))
+                                        throw Failure("LIMIT_REACHED", "Record/attribute limit reached.");
+                                    var attributes = new Dictionary<string, string>(StringComparer.Ordinal);
+                                    var element = Tuple.Create(id, parent, local, attributes, new StringBuilder());
+                                    elements.Add(element);
+                                    byId.Add(id, element);
+                                    writer.WriteStartElement(record.Prefix, record.LocalName, record.NamespaceURI);
+                                    bool queryAttribute = false;
+                                    if (record.MoveToFirstAttribute())
+                                    {
+                                        do
+                                        {
+                                            chars += record.Name.Length;
+                                            string value = Value();
+                                            if (chars > Limit("MaxRecordChars"))
+                                                throw Oversized("Record character limit reached.");
+                                            attributes.Add(record.Name, value);
+                                            if (value.Length > 0)
+                                                values.Add(value);
+                                            queryAttribute |= record.LocalName == "QueryID";
+                                            writer.WriteAttributeString(
+                                                record.Prefix,
+                                                record.LocalName,
+                                                record.NamespaceURI,
+                                                value
+                                            );
+                                        } while (record.MoveToNextAttribute());
+                                        record.MoveToElement();
+                                    }
+                                    if (id != 1 && local == "BAQ" && queryAttribute)
+                                        baqs++;
+                                    if (id != 1 && local == "BpmDirective")
+                                        bpms++;
+                                    if (empty)
+                                        writer.WriteEndElement();
+                                    else
+                                        stack.Push(id);
+                                }
+                                else
+                                {
+                                    string value = Value();
+                                    if (value.Length > 0)
+                                        values.Add(value);
+                                    if (
+                                        parent > 0
+                                        && new[]
+                                        {
+                                            XmlNodeType.Text,
+                                            XmlNodeType.CDATA,
+                                            XmlNodeType.Whitespace,
+                                            XmlNodeType.SignificantWhitespace
+                                        }.Contains(record.NodeType)
+                                    )
+                                        byId[parent].Item5.Append(value);
+                                    switch (record.NodeType)
+                                    {
+                                        case XmlNodeType.Text:
+                                            writer.WriteString(value);
+                                            break;
+                                        case XmlNodeType.CDATA:
+                                            writer.WriteCData(value);
+                                            break;
+                                        case XmlNodeType.Whitespace:
+                                        case XmlNodeType.SignificantWhitespace:
+                                            writer.WriteWhitespace(value);
+                                            break;
+                                        case XmlNodeType.Comment:
+                                            writer.WriteComment(value);
+                                            break;
+                                        case XmlNodeType.ProcessingInstruction:
+                                            writer.WriteProcessingInstruction(record.Name, value);
+                                            break;
+                                        default:
+                                            throw Failure("PARSE_FAILURE", "Unsupported XML node.");
+                                    }
+                                }
+                                writer.Flush();
+                                if (xml.Length > Limit("MaxRecordChars"))
+                                    throw Oversized("Rendered record exceeds character limit.");
+                            }
+                            writer.Flush();
+                        }
+                    }
+                    catch (InvalidOperationException error) when (IsOversized(error))
+                    {
+                        oversized = true;
+                    }
+                    if (oversized)
+                    {
+                        allNodes = nodesBefore;
+                        ordinal++;
+                        skipped++;
+                        NoteSkipped(skippedOrdinals, current);
+                        continue;
+                    }
+                    string Attr(int id, string name)
+                    {
+                        string value;
+                        return byId[id].Item4.TryGetValue(name, out value) ? value : null;
+                    }
+                    string recordedTime = (Attr(1, "Utc") ?? Attr(1, "utc")) ?? "";
+                    DateTime? time = OffsetTime(recordedTime);
+                    decimal duration;
+                    object ms =
+                        Decimal.TryParse(
+                            Attr(1, "dur"),
+                            NumberStyles.Number,
+                            CultureInfo.InvariantCulture,
+                            out duration
+                        )
+                        && duration >= 0
+                            ? (object)duration
+                            : DBNull.Value;
+                    string exceptionType = null,
+                        message = Attr(1, "msg");
+                    int exceptions = 0;
+                    var exceptionIds = new Dictionary<int, int>();
+                    foreach (var element in elements)
+                    {
+                        int id = element.Item1;
+                        string local = element.Item3,
+                            scalar = element.Item5.ToString();
+                        if (local == "Exception")
+                        {
+                            int parent = element.Item2;
+                            object parentException = DBNull.Value;
+                            while (parent > 0)
+                            {
+                                if (exceptionIds.ContainsKey(parent))
+                                {
+                                    parentException = exceptionIds[parent];
+                                    break;
+                                }
+                                parent = byId[parent].Item2;
+                            }
+                            var match = Regex.Match(
+                                scalar.TrimStart(),
+                                "^[A-Za-z_][A-Za-z0-9_.+`]*(?:Exception|Error)(?=:|\\s|$)"
+                            );
+                            string type = Attr(id, "type") ?? Attr(id, "Type") ?? (match.Success ? match.Value : null),
+                                errorMessage = Attr(id, "msg") ?? Attr(id, "Message") ?? scalar;
+                            exceptionType = exceptionType ?? type;
+                            message = message ?? errorMessage;
+                            exceptionIds[id] = ++exceptions;
+                            model
+                                .Tables["Exceptions"]
+                                .Rows.Add(
+                                    current,
+                                    exceptions,
+                                    parentException,
+                                    id,
+                                    NullText(type),
+                                    NullText(errorMessage)
+                                );
+                            if (type != null)
+                                model.Tables["ReferenceValues"].Rows.Add(current, id, "Exception", type);
+                            if (errorMessage != null)
+                                model.Tables["ReferenceValues"].Rows.Add(current, id, "ErrorMessage", errorMessage);
+                        }
+                        if (local == "BAQ" || local == "BpmDirective")
+                        {
+                            string value = Attr(id, local == "BAQ" ? "QueryID" : "ID") ?? Attr(id, "Name") ?? scalar;
+                            if (!String.IsNullOrEmpty(value))
+                                model
+                                    .Tables["ReferenceValues"]
+                                    .Rows.Add(current, id, local == "BAQ" ? "BAQ" : "BPM", value);
+                        }
+                    }
+                    foreach (
+                        var pair in new[]
+                        {
+                            Tuple.Create("usr", "User"),
+                            Tuple.Create("act", "Action"),
+                            Tuple.Create("correlationId", "Correlation")
+                        }
+                    )
+                    {
+                        var value = Attr(1, pair.Item1);
+                        if (value != null)
+                            model.Tables["ReferenceValues"].Rows.Add(current, 1, pair.Item2, value);
+                    }
+                    // Same 16,384-character display cap on Records.Message as Parser.csfrag.
+                    bool truncated = message != null && message.Length > 16384;
+                    string fragment = xml.ToString();
+                    model
+                        .Tables["Records"]
+                        .Rows.Add(
+                            source,
+                            file,
+                            hash.Length == 0 ? (object)DBNull.Value : hash,
+                            HashText(fragment),
+                            elements[0].Item3,
+                            recordedTime,
+                            time.HasValue ? "UTC"
+                                : (Attr(1, "Utc") ?? Attr(1, "utc")) == null ? "Missing"
+                                : "Unknown",
+                            current,
+                            time.HasValue ? (object)time.Value : DBNull.Value,
+                            NullText(Attr(1, "usr")),
+                            NullText(Attr(1, "act")),
+                            NullText(Attr(1, "correlationId")),
+                            NullText(exceptionType),
+                            NullText(truncated ? message.Substring(0, 16384) : message),
+                            ms,
+                            truncated
+                        );
+                    model.Tables["RecordFacts"].Rows.Add(source, current, baqs, bpms, exceptions);
+                    foreach (string value in values)
+                        model.Tables["SearchValues"].Rows.Add(current, value);
+                    model.Tables["RecordFragments"].Rows.Add(current, fragment);
+                    working += fragment.Length * 2L + values.Sum(v => v.Length * 2L + 64) + 1024;
+                    ordinal++;
+                    // Batch flush targets (512 records / 2 MiB) decide when memory is reused; they never
+                    // end a scan. Tunable operating default (docs/LOGLIB-LIMITS.md).
+                    if (model.Tables["Records"].Rows.Count >= 512 || working >= 2 * 1024 * 1024)
+                        if (!Flush())
+                        {
+                            status = "Stopped";
+                            reason = "The consumer stopped the scan; later records were not read.";
+                            break;
+                        }
+                }
+            }
+        }
+        catch (XmlException error)
+        {
+            status = "ParseFailure";
+            reason = error.Message;
+            if (ordinal == 0)
+                throw Failure("PARSE_FAILURE", "XML could not be parsed safely.");
+        }
+        catch (InvalidOperationException error)
+            when (!dispatching && Convert.ToString(error.Data["LogLib.Code"]) == "LIMIT_REACHED")
+        {
+            status = "LimitReached";
+            reason = error.Message;
+        }
+        Flush();
+    }
+    bool complete = status == "Complete";
+    if (skipped > 0)
+    {
+        if (complete)
+            status = "RecordsSkipped";
+        reason = (reason.Length > 0 ? reason + " " : "") + SkippedRecordsReason(skipped, skippedOrdinals);
+    }
+    Single(model, "Schema")["Complete"] = complete;
+    model.Tables["ParseCoverage"].Rows.Clear();
+    model.Tables["ParseCoverage"].Rows.Add(complete, ordinal, allNodes, status, reason);
+    return model;
+}

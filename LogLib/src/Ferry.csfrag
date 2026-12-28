@@ -1,0 +1,320 @@
+DataSet FerryRequest(
+    string plugin,
+    string folder,
+    string path,
+    string operation,
+    string snapshot,
+    long offset,
+    int length
+)
+{
+    var set = new DataSet("FerryRequest");
+    var request = set.Tables.Add("Request");
+    request.Columns.Add("Plugin", typeof(string));
+    var row = request.NewRow();
+    row["Plugin"] = plugin;
+    if (operation.StartsWith("read.", StringComparison.Ordinal))
+    {
+        request.Columns.Add("PluginOperation", typeof(string));
+        row["PluginOperation"] = operation;
+    }
+    if (snapshot.Length > 0)
+    {
+        request.Columns.Add("SnapshotId", typeof(string));
+        row["SnapshotId"] = snapshot;
+    }
+    if (operation == "read")
+    {
+        request.Columns.Add("Offset", typeof(long));
+        request.Columns.Add("Length", typeof(int));
+        row["Offset"] = offset;
+        row["Length"] = length;
+    }
+    request.Rows.Add(row);
+    var location = set.Tables.Add("Location");
+    location.Columns.Add("Folder", typeof(string));
+    location.Columns.Add("Path", typeof(string));
+    location.Rows.Add(folder, path);
+    return set;
+}
+// The native shim maps Ferry's named outputs to this exact response tuple.
+DataSet ReadFerry(
+    Func<
+        string,
+        DataSet,
+        (
+            DataSet Data,
+            string Bytes,
+            bool Success,
+            string Code,
+            string Message,
+            bool Retryable,
+            bool Uncertain,
+            string Cursor
+        )
+    > invoke,
+    string plugin,
+    string folder,
+    string path
+)
+{
+    return ReadFerryArtifact(invoke, plugin, folder, path, Limit("MaxFileBytes"), true, 0, -1, true);
+}
+DataSet ReadFerryArtifact(
+    Func<
+        string,
+        DataSet,
+        (
+            DataSet Data,
+            string Bytes,
+            bool Success,
+            string Code,
+            string Message,
+            bool Retryable,
+            bool Uncertain,
+            string Cursor
+        )
+    > invoke,
+    string plugin,
+    string folder,
+    string path,
+    long maximumBytes,
+    bool nativeCopy,
+    long startOffset = 0,
+    int requestedLength = -1,
+    bool publicSource = false
+)
+{
+    // Public sources pass the published location policy. Cache artifacts have private
+    // generated paths (checked by FerryStorage) and a separate admission budget.
+    if (publicSource)
+        Location(plugin, folder, path, true);
+    var clock = Stopwatch.StartNew();
+    string snapshot = Guid.NewGuid().ToString("N");
+    Exception primary = null,
+        cleanup = null;
+    byte[] bytes = null;
+    string hash = "";
+    bool attempted = false;
+    (
+        DataSet Data,
+        string Bytes,
+        bool Success,
+        string Code,
+        string Message,
+        bool Retryable,
+        bool Uncertain,
+        string Cursor
+    ) Call(string operation, long offset = 0, int length = 0)
+    {
+        if (clock.ElapsedMilliseconds >= Limit("WorkMilliseconds") && operation != "read.close")
+            throw Failure("LIMIT_REACHED", "Ferry acquisition time budget reached.");
+        var reply = invoke(
+            operation.StartsWith("read.", StringComparison.Ordinal) ? "plugin.call" : operation,
+            FerryRequest(plugin, folder, path, operation, snapshot, offset, length)
+        );
+        if (!reply.Success)
+        {
+            var failure = Failure(PublicCode(reply.Code), "Ferry operation failed: " + operation);
+            failure.Data["LogLib.ProviderCode"] = reply.Code;
+            failure.Data["LogLib.Retryable"] = reply.Retryable;
+            failure.Data["LogLib.Uncertain"] = reply.Uncertain;
+            failure.Data["LogLib.SnapshotId"] = snapshot;
+            throw failure;
+        }
+        if (
+            operation != "read.acquire"
+            && (
+                reply.Data == null
+                || !reply.Data.Tables.Contains("Result")
+                || reply.Data.Tables["Result"].Rows.Count != 1
+            )
+        )
+            throw Failure("INTEGRITY_FAILURE", "Ferry result schema/cardinality is invalid.");
+        return reply;
+    }
+    T Fact<T>(DataRow row, string name)
+    {
+        if (!row.Table.Columns.Contains(name) || row.Table.Columns[name].DataType != typeof(T) || row.IsNull(name))
+            throw Failure("INTEGRITY_FAILURE", "Missing/invalid Ferry fact: " + name);
+        return (T)row[name];
+    }
+    void MatchLocation(DataRow row, bool snapshotResult = false)
+    {
+        // Pinned folder providers bind read.begin with Folder/Path; ranges use Location__ fields.
+        string prefix = snapshotResult && row.Table.Columns.Contains("Folder") ? "" : "Location__";
+        if (Fact<string>(row, prefix + "Folder") != folder || Fact<string>(row, prefix + "Path") != path)
+            throw Failure("INTEGRITY_FAILURE", "Ferry returned another source location.");
+    }
+    try
+    {
+        var stat = Call("stat");
+        var statFacts = Single(stat.Data, "Result");
+        if (!Fact<bool>(statFacts, "Exists"))
+            throw Failure("NOT_FOUND", "Selected source is missing.");
+        if (stat.Data.Tables.Contains("Files") && stat.Data.Tables["Files"].Rows.Count == 1)
+        {
+            var metadata = stat.Data.Tables["Files"].Rows[0];
+            MatchLocation(metadata);
+            if (metadata.Table.Columns.Contains("ByteLength") && !metadata.IsNull("ByteLength"))
+            {
+                long knownSize = Fact<long>(metadata, "ByteLength");
+                if (knownSize < 0 || knownSize > maximumBytes)
+                    throw Failure(
+                        "LIMIT_REACHED",
+                        "Metadata size exceeds acquisition budget before snapshot allocation."
+                    );
+            }
+        }
+        attempted = true;
+        var begin = Call("read.begin");
+        var facts = Single(begin.Data, "Result");
+        MatchLocation(facts, true);
+        if (Fact<string>(facts, "SnapshotId").Replace("-", "") != snapshot)
+            throw Failure("INTEGRITY_FAILURE", "Snapshot identity mismatch.");
+        long size = Fact<long>(facts, "ByteLength");
+        // Trust the internal Ferry snapshot hash; transferred bytes are not rehashed.
+        hash = Fact<string>(facts, "ContentSha256");
+        if (size < 0 || size > maximumBytes || size > Int32.MaxValue)
+            throw Failure("LIMIT_REACHED", "File exceeds acquisition byte budget.");
+        if (!ValidHash(hash))
+            throw Failure("INTEGRITY_FAILURE", "Invalid snapshot content hash.");
+        if (
+            startOffset < 0
+            || startOffset > size
+            || requestedLength < -1
+            || requestedLength >= 0 && requestedLength > size - startOffset
+        )
+            throw Failure("INTEGRITY_FAILURE", "Saved artifact window is outside its snapshot.");
+        long transferBytes = requestedLength < 0 ? size - startOffset : requestedLength,
+            endOffset = startOffset + transferBytes;
+        hash = hash.ToLowerInvariant();
+        bytes = new byte[(int)transferBytes];
+        bool copied = false;
+        if (nativeCopy && startOffset == 0 && transferBytes == size)
+        {
+            DataSet carrier = null;
+            try
+            {
+                carrier = Call("read.acquire").Data;
+            }
+            catch (Exception error)
+            {
+                // Only an explicit unsupported capability permits the range fallback.
+                string providerCode = Convert.ToString(error.Data["LogLib.ProviderCode"]);
+                if (
+                    (providerCode != "UNSUPPORTED_OPERATION" && providerCode != "NOT_SUPPORTED")
+                    || Flag(error, "LogLib.Uncertain")
+                )
+                    throw;
+            }
+            if (carrier != null)
+            {
+                var table = carrier.Tables["SnapshotCopy"];
+                if (
+                    table == null
+                    || table.Rows.Count != 1
+                    || !table.Columns.Contains("ContractVersion")
+                    || !table.Columns.Contains("ByteLength")
+                    || !table.Columns.Contains("Sha256")
+                    || !table.Columns.Contains("Copy")
+                )
+                    throw Failure("INTEGRITY_FAILURE", "Invalid native snapshot capability.");
+                var item = table.Rows[0];
+                if (
+                    Fact<int>(item, "ContractVersion") != 1
+                    || Fact<long>(item, "ByteLength") != size
+                    || Fact<string>(item, "Sha256").ToLowerInvariant() != hash
+                    || !(item["Copy"] is Func<Stream, Action<long>, long>)
+                )
+                    throw Failure("INTEGRITY_FAILURE", "Native snapshot facts differ.");
+                using (var destination = new MemoryStream(bytes, 0, bytes.Length, true, true))
+                {
+                    long count = ((Func<Stream, Action<long>, long>)item["Copy"])(destination, n =>
+                    {
+                        if (n < 0 || n > size || clock.ElapsedMilliseconds >= Limit("WorkMilliseconds"))
+                            throw Failure("LIMIT_REACHED", "Native snapshot copy exceeded its work budget.");
+                    });
+                    if (count != size || destination.Position != size)
+                        throw Failure("INTEGRITY_FAILURE", "Native snapshot copy length differs.");
+                }
+                copied = true;
+            }
+        }
+        for (long offset = startOffset; !copied && offset < endOffset; )
+        {
+            // 16 MiB server-to-server range (docs/LOGLIB-LIMITS.md).
+            int count = (int)Math.Min(16 * 1024 * 1024, endOffset - offset);
+            var response = Call("read", offset, count);
+            var range = Single(response.Data, "Result");
+            MatchLocation(range);
+            if (response.Bytes == null || response.Bytes.Length > ((count + 2L) / 3) * 4 + 4)
+                throw Failure("INTEGRITY_FAILURE", "Range byte channel is oversized.");
+            byte[] part;
+            try
+            {
+                part = Convert.FromBase64String(response.Bytes);
+            }
+            catch (FormatException)
+            {
+                throw Failure("INTEGRITY_FAILURE", "Malformed range byte channel.");
+            }
+            if (
+                part.Length != count
+                || Fact<long>(range, "Offset") != offset
+                || Fact<string>(range, "ContentSha256").ToLowerInvariant() != hash
+            )
+                throw Failure("INTEGRITY_FAILURE", "Short or changed source range.");
+            string revision = Text(facts, "Revision");
+            if (Text(range, "Revision") != revision)
+                throw Failure("INTEGRITY_FAILURE", "Range revision changed.");
+            Buffer.BlockCopy(part, 0, bytes, (int)(offset - startOffset), count);
+            offset += count;
+        }
+    }
+    catch (Exception error)
+    {
+        primary = error;
+    }
+    finally
+    {
+        if (attempted)
+        {
+            try
+            {
+                Call("read.close");
+            }
+            catch (Exception error)
+            {
+                cleanup = error;
+            }
+        }
+    }
+    if (primary != null)
+    {
+        if (attempted)
+            primary.Data["LogLib.SnapshotId"] = snapshot;
+        if (cleanup != null)
+        {
+            primary.Data["LogLib.CleanupCode"] = ProviderOrCode(cleanup);
+            if (Flag(cleanup, "LogLib.Uncertain"))
+                primary.Data["LogLib.Uncertain"] = true;
+        }
+        throw primary;
+    }
+    var result = new DataSet("LogLibAcquisition");
+    var file = result.Tables.Add("Acquisition");
+    file.Columns.Add("Bytes", typeof(byte[]));
+    file.Columns.Add("ContentSha256", typeof(string));
+    file.Columns.Add("CleanupCode", typeof(string));
+    file.Columns.Add("SnapshotId", typeof(string));
+    file.Columns.Add("CleanupUncertain", typeof(bool));
+    file.Rows.Add(
+        bytes,
+        hash,
+        cleanup == null ? "" : ProviderOrCode(cleanup),
+        snapshot,
+        cleanup != null && Flag(cleanup, "LogLib.Uncertain")
+    );
+    return result;
+}

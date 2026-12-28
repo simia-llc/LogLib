@@ -1,0 +1,122 @@
+DataSet NormalizeParameters(DataTable parameters)
+{
+    var result = NewSet("TaskParameters", "ParameterSlots");
+    var declared = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        { "string", "ParamCharacter" },
+        { "character", "ParamCharacter" },
+        { "nvarchar", "ParamCharacter" },
+        { "boolean", "ParamLogical" },
+        { "bool", "ParamLogical" },
+        { "bit", "ParamLogical" },
+        { "int", "ParamInteger" },
+        { "integer", "ParamInteger" },
+        { "int32", "ParamInteger" },
+        { "int64", "ParamLong" },
+        { "long", "ParamLong" },
+        { "decimal", "ParamDecimal" },
+        { "double", "ParamDecimal" },
+        { "numeric", "ParamDecimal" },
+        { "date", "ParamDate" },
+        { "datetime", "ParamDate" }
+    };
+    foreach (DataRow parameter in parameters.Rows)
+    {
+        string name = Text(parameter, "ParamName"),
+            label = Text(parameter, "ParamLabel"),
+            originalType = Text(parameter, "ParamDataType");
+        string type = originalType.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
+            ? originalType.Substring(7)
+            : originalType;
+        var slots = new[]
+        {
+            "ParamCharacter",
+            "ParamLogical",
+            "ParamInteger",
+            "ParamLong",
+            "ParamDecimal",
+            "ParamDate",
+            "ParamToken"
+        }
+            .Where(parameters.Columns.Contains)
+            .ToArray();
+        foreach (var slot in slots)
+            result
+                .Tables["ParameterSlots"]
+                .Rows.Add(
+                    name,
+                    slot,
+                    parameters.Columns[slot].DataType.FullName,
+                    parameter.IsNull(slot)
+                        ? (object)DBNull.Value
+                        : Convert.ToString(parameter[slot], CultureInfo.InvariantCulture),
+                    parameter.IsNull(slot)
+                );
+        string selected = null,
+            resolution;
+        if (declared.ContainsKey(type))
+        {
+            selected = declared[type];
+            resolution = parameters.Columns.Contains(selected) ? "Declared" : "MissingSlot";
+        }
+        else
+        {
+            var populated = slots.Where(x => !parameter.IsNull(x)).ToArray();
+            if (populated.Length == 1)
+            {
+                selected = populated[0];
+                resolution = type.Length == 0 ? "Inferred" : "UnknownTypeInferred";
+            }
+            else
+                resolution = populated.Length == 0 ? "Unknown" : "Ambiguous";
+        }
+        bool isNull = selected == null || !parameters.Columns.Contains(selected) || parameter.IsNull(selected);
+        string value = isNull ? null : Convert.ToString(parameter[selected], CultureInfo.InvariantCulture);
+        object boolean = DBNull.Value,
+            number = DBNull.Value,
+            date = DBNull.Value,
+            integer = DBNull.Value;
+        bool bv;
+        decimal nv;
+        DateTime dv;
+        long iv;
+        if (!isNull && selected == "ParamLogical" && Boolean.TryParse(value, out bv))
+            boolean = bv;
+        if (
+            !isNull
+            && selected == "ParamDecimal"
+            && Decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out nv)
+        )
+            number = nv;
+        if (
+            !isNull
+            && selected == "ParamDate"
+            && DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out dv)
+        )
+            date = dv;
+        // Int64 values are only validated here; the text is stored (Int64Text) to keep the exact value.
+        if (
+            !isNull
+            && (selected == "ParamInteger" || selected == "ParamLong")
+            && Int64.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)
+        )
+            integer = value;
+        result
+            .Tables["TaskParameters"]
+            .Rows.Add(
+                name,
+                label,
+                originalType,
+                resolution,
+                NullText(selected),
+                NullText(value),
+                isNull,
+                boolean,
+                number,
+                date,
+                integer
+            );
+    }
+    ResponseBound(result);
+    return result;
+}

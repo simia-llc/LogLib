@@ -1,0 +1,393 @@
+Dictionary<int, Tuple<int, int, int>> DiagnosticCounts(DataSet model, Action budget)
+{
+    if (
+        model.Tables.Contains("RecordFacts")
+        && model.Tables["RecordFacts"].Rows.Count == model.Tables["Records"].Rows.Count
+    )
+        return model
+            .Tables["RecordFacts"]
+            .AsEnumerable()
+            .ToDictionary(
+                row => (int)row["Ordinal"],
+                row =>
+                {
+                    budget();
+                    return Tuple.Create((int)row["BAQCount"], (int)row["BPMCount"], (int)row["ExceptionCount"]);
+                }
+            );
+    var result = new Dictionary<int, Tuple<int, int, int>>();
+    var queries = new HashSet<Tuple<int, int>>();
+    foreach (DataRow attribute in Table(model, "Attributes").Rows)
+    {
+        budget();
+        if (Text(attribute, "LocalName") == "QueryID")
+            queries.Add(Tuple.Create((int)attribute["Ordinal"], (int)attribute["NodeId"]));
+    }
+    foreach (DataRow node in Table(model, "Nodes").Rows)
+    {
+        budget();
+        if (Text(node, "Kind") != "Element")
+            continue;
+        int ordinal = (int)node["Ordinal"],
+            id = (int)node["NodeId"];
+        var prior = result.ContainsKey(ordinal) ? result[ordinal] : Tuple.Create(0, 0, 0);
+        string name = Text(node, "LocalName");
+        result[ordinal] = Tuple.Create(
+            prior.Item1 + (id != 1 && name == "BAQ" && queries.Contains(Tuple.Create(ordinal, id)) ? 1 : 0),
+            prior.Item2 + (id != 1 && name == "BpmDirective" ? 1 : 0),
+            prior.Item3 + (name == "Exception" ? 1 : 0)
+        );
+    }
+    return result;
+}
+DataRow ValidateQuery(DataSet query)
+{
+    Validate(
+        query,
+        new Dictionary<string, string> { { "Query", "ServerQuery" } },
+        new Dictionary<string, int> { { "Query", 1 } }
+    );
+    var q = Single(query, "Query");
+    Range(InputInt(q, "Skip"), 0, (int)Limit("MaxSkip"));
+    Range(InputInt(q, "MaxRows"), 1, (int)Limit("MaxRows"));
+    // Matched in memory against parsed record values, which can be as long as a record: no length
+    // cap. MaxRequestBytes bounds the request and WorkMilliseconds the time.
+    foreach (var name in new[] { "User", "Action", "Correlation", "ExceptionType", "Text", "ReferenceValue" })
+        CheckText(Text(q, name), Int32.MaxValue);
+    foreach (var name in new[] { "FromUtc", "ToUtc" })
+        if (Text(q, name).Length > 0 && !OffsetTime(Text(q, name)).HasValue)
+            throw Failure("INVALID_REQUEST", "Time filters require explicit UTC/offset.");
+    if (OffsetTime(Text(q, "FromUtc")) > OffsetTime(Text(q, "ToUtc")))
+        throw Failure("INVALID_REQUEST", "Time interval is reversed.");
+    if (!q.IsNull("MinDurationMs") && InputDecimal(q, "MinDurationMs") < 0)
+        throw Failure("INVALID_REQUEST", "Duration must be nonnegative.");
+    string category = Text(q, "Category"),
+        field = Text(q, "ReferenceField"),
+        value = Text(q, "ReferenceValue");
+    if (!new[] { "all", "errors", "slow", "baq", "bpm", "undated" }.Contains(category))
+        throw Failure("INVALID_REQUEST", "Unsupported investigation category.");
+    if (category == "slow" && q.IsNull("MinDurationMs"))
+        throw Failure("INVALID_REQUEST", "Slow category requires a duration.");
+    if (
+        !new[] { "", "User", "Action", "Correlation", "BAQ", "BPM", "Exception", "ErrorMessage" }.Contains(field)
+        || (field.Length == 0) != (value.Length == 0)
+    )
+        throw Failure("INVALID_REQUEST", "Reference field/value must form a supported exact pair.");
+    return q;
+}
+DataSet QueryParsed(DataSet model, DataSet query)
+{
+    var clock = Stopwatch.StartNew();
+    return QueryParsedTimed(model, query, () => clock.ElapsedMilliseconds);
+}
+DataSet QueryParsedTimed(DataSet model, DataSet query, Func<long> elapsedMilliseconds)
+{
+    void CheckBudget()
+    {
+        if (elapsedMilliseconds() >= Limit("WorkMilliseconds"))
+            throw Failure("LIMIT_REACHED", "Query time budget reached while building evidence or summaries.");
+    }
+    DataRow Budget(DataRow row)
+    {
+        CheckBudget();
+        return row;
+    }
+    CheckBudget();
+    var q = ValidateQuery(query);
+    if (
+        model == null
+        || !model.Tables.Contains("Schema")
+        || model.Tables["Schema"].Rows.Count != 1
+        || (int)model.Tables["Schema"].Rows[0]["FileVersion"] != 1
+        || Text(model.Tables["Schema"].Rows[0], "RecordHashScheme") != "loglib.record.v1"
+    )
+        throw Failure("INVALID_REQUEST", "Invalid parsed model generation.");
+    var result = NewSet(
+        "Records",
+        "Coverage",
+        "Summary",
+        "Groups",
+        "ErrorTypes",
+        "Hotspots",
+        "FileFacts",
+        "ActivityStats",
+        "LogComparison",
+        "Page",
+        "RecordFacts",
+        "FileCoverageFacts"
+    );
+    var references = Table(model, "ReferenceValues")
+        .AsEnumerable()
+        .Select(Budget)
+        .GroupBy(x => (int)x["Ordinal"])
+        .ToDictionary(x => x.Key, x => x.ToArray());
+    var errors = Table(model, "Exceptions")
+        .AsEnumerable()
+        .Select(Budget)
+        .GroupBy(x => (int)x["Ordinal"])
+        .ToDictionary(x => x.Key, x => x.ToArray());
+    bool indexed = model.Tables.Contains("SearchValues");
+    var nodes = indexed
+        ? null
+        : Table(model, "Nodes")
+            .AsEnumerable()
+            .Select(Budget)
+            .GroupBy(x => (int)x["Ordinal"])
+            .ToDictionary(x => x.Key, x => x.ToArray());
+    var attributes = indexed
+        ? null
+        : Table(model, "Attributes")
+            .AsEnumerable()
+            .Select(Budget)
+            .GroupBy(x => (int)x["Ordinal"])
+            .ToDictionary(x => x.Key, x => x.ToArray());
+    string category = Text(q, "Category"),
+        needle = Text(q, "Text");
+    DateTime? from = OffsetTime(Text(q, "FromUtc")),
+        to = OffsetTime(Text(q, "ToUtc"));
+    var search =
+        indexed && needle.Length > 0
+            ? model
+                .Tables["SearchValues"]
+                .AsEnumerable()
+                .Select(Budget)
+                .GroupBy(x => (int)x["Ordinal"])
+                .ToDictionary(x => x.Key, x => x.Select(r => Text(r, "Value")).ToArray())
+            : null;
+    var matched = new List<DataRow>();
+    int scanned = 0;
+    bool complete = (bool)model.Tables["Schema"].Rows[0]["Complete"];
+    // Skipped oversized records were never searched, so their file is partial evidence.
+    if (
+        model.Tables.Contains("ParseCoverage")
+        && model.Tables["ParseCoverage"].Rows.Count == 1
+        && SkippedRecords(model.Tables["ParseCoverage"].Rows[0])
+    )
+        complete = false;
+    foreach (DataRow row in Table(model, "Records").Rows)
+    {
+        CheckBudget();
+        scanned++;
+        int ordinal = (int)row["Ordinal"];
+        if (
+            new[] { "User", "Action", "Correlation", "ExceptionType" }.Any(field =>
+                Text(q, field).Length > 0 && (row.IsNull(field) || Text(row, field) != Text(q, field))
+            )
+        )
+            continue;
+        if (
+            (from.HasValue || to.HasValue)
+            && (
+                row.IsNull("TimeUtc")
+                || (from.HasValue && (DateTime)row["TimeUtc"] < from.Value)
+                || (to.HasValue && (DateTime)row["TimeUtc"] > to.Value)
+            )
+        )
+            continue;
+        if (
+            !q.IsNull("MinDurationMs")
+            && (row.IsNull("DurationMs") || (decimal)row["DurationMs"] < InputDecimal(q, "MinDurationMs"))
+        )
+            continue;
+        if (((bool)q["ExceptionsOnly"] || category == "errors") && !errors.ContainsKey(ordinal))
+            continue;
+        if (category == "undated" && !row.IsNull("TimeUtc"))
+            continue;
+        if (
+            (category == "baq" || category == "bpm")
+            && (
+                !references.ContainsKey(ordinal)
+                || !references[ordinal].Any(x => Text(x, "Field") == category.ToUpperInvariant())
+            )
+        )
+            continue;
+        if ((bool)q["HidePolling"])
+        {
+            var components = Text(row, "Action").Replace("\\", "/").Split('/');
+            if (
+                components.Length >= 2
+                && Polling()
+                    .Contains(
+                        components[components.Length - 2] + "/" + components[components.Length - 1],
+                        StringComparer.Ordinal
+                    )
+            )
+                continue;
+        }
+        if (
+            Text(q, "ReferenceField").Length > 0
+            && (
+                !references.ContainsKey(ordinal)
+                || !references[ordinal]
+                    .Any(x =>
+                        Text(x, "Field") == Text(q, "ReferenceField") && Text(x, "Value") == Text(q, "ReferenceValue")
+                    )
+            )
+        )
+            continue;
+        if (needle.Length > 0)
+        {
+            if (
+                indexed
+                    ? !search.ContainsKey(ordinal)
+                        || !search[ordinal].Any(value => value.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    : !nodes[ordinal].Any(x => Text(x, "Text").IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                        && (
+                            !attributes.ContainsKey(ordinal)
+                            || !attributes[ordinal]
+                                .Any(x => Text(x, "Value").IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                        )
+            )
+                continue;
+        }
+        matched.Add(row);
+    }
+    int skip = InputInt(q, "Skip"),
+        max = InputInt(q, "MaxRows");
+    var diagnostics = DiagnosticCounts(model, CheckBudget);
+    string recordSource = Text(Single(model, "File"), "SourceId");
+    foreach (var row in matched.Skip(skip).Take(max))
+    {
+        result.Tables["Records"].ImportRow(row);
+        var counts = diagnostics[(int)row["Ordinal"]];
+        result.Tables["RecordFacts"].Rows.Add(recordSource, row["Ordinal"], counts.Item1, counts.Item2, counts.Item3);
+    }
+    object Total(IEnumerable<DataRow> rows)
+    {
+        var values = rows.Select(Budget)
+            .Where(x => !x.IsNull("DurationMs"))
+            .Select(x => (decimal)x["DurationMs"])
+            .ToArray();
+        return values.Length == 0 ? (object)DBNull.Value : values.Sum();
+    }
+    object Max(IEnumerable<DataRow> rows)
+    {
+        var values = rows.Select(Budget)
+            .Where(x => !x.IsNull("DurationMs"))
+            .Select(x => (decimal)x["DurationMs"])
+            .ToArray();
+        return values.Length == 0 ? (object)DBNull.Value : values.Max();
+    }
+    int Timed(IEnumerable<DataRow> rows)
+    {
+        return rows.Select(Budget).Count(x => !x.IsNull("DurationMs"));
+    }
+    result
+        .Tables["Summary"]
+        .Rows.Add(
+            matched.Count,
+            Timed(matched),
+            Total(matched),
+            Max(matched),
+            "Matched evidence scanned before paging"
+        );
+    // Correlation IDs are nearly unique per record, so grouping by them grows with the match count and could push
+    // all-activity searches past MaxResponseBytes. Correlation stays a searchable reference field; it is not a summary dimension.
+    foreach (var dimension in new[] { "User", "Action" })
+    foreach (var group in matched.Select(Budget).GroupBy(x => x.IsNull(dimension) ? "(unknown)" : Text(x, dimension)))
+        result.Tables["Groups"].Rows.Add(dimension, group.Key, group.Count(), Timed(group), Total(group), Max(group));
+    foreach (var group in matched.Select(Budget).GroupBy(x => x.IsNull("Action") ? "(unknown)" : Text(x, "Action")))
+    {
+        // Two contract tables with the same rows on purpose: ActivityStats and Hotspots are
+        // separate published views of per-action timing.
+        result.Tables["ActivityStats"].Rows.Add(group.Key, group.Count(), Timed(group), Total(group), Max(group));
+        result.Tables["Hotspots"].Rows.Add(group.Key, group.Count(), Timed(group), Total(group), Max(group));
+    }
+    var selectedByOrdinal = matched.Select(Budget).ToDictionary(x => (int)x["Ordinal"]);
+    // Repeated errors counts records once; nested exceptions and continuation frames remain in detail.
+    foreach (
+        var group in Table(model, "Exceptions")
+            .AsEnumerable()
+            .Select(Budget)
+            .Where(x => selectedByOrdinal.ContainsKey((int)x["Ordinal"]))
+            .GroupBy(x => (int)x["Ordinal"])
+            .Select(x => x.OrderBy(e => (int)e["ExceptionId"]).First())
+            .GroupBy(x => Tuple.Create(Text(x, "Type"), Text(x, "Message")))
+    )
+    {
+        var times = group
+            .Select(Budget)
+            .Select(x => selectedByOrdinal[(int)x["Ordinal"]])
+            .Where(x => !x.IsNull("TimeUtc"))
+            .Select(x => (DateTime)x["TimeUtc"])
+            .ToArray();
+        result
+            .Tables["ErrorTypes"]
+            .Rows.Add(
+                group.Key.Item1,
+                group.Key.Item2,
+                group.Count(),
+                1,
+                times.Length == 0 ? (object)DBNull.Value : times.Min(),
+                times.Length == 0 ? (object)DBNull.Value : times.Max()
+            );
+    }
+    var fact = Single(model, "File");
+    string source = Text(fact, "SourceId");
+    var all = Table(model, "Records").AsEnumerable().Select(Budget).ToArray();
+    var knownTimes = all.Select(Budget).Where(x => !x.IsNull("TimeUtc")).Select(x => (DateTime)x["TimeUtc"]).ToArray();
+    result
+        .Tables["FileFacts"]
+        .Rows.Add(
+            source,
+            all.Length,
+            errors.Count,
+            Timed(all),
+            knownTimes.Length == 0 ? (object)DBNull.Value : knownTimes.Min(),
+            knownTimes.Length == 0 ? (object)DBNull.Value : knownTimes.Max()
+        );
+    result
+        .Tables["FileCoverageFacts"]
+        .Rows.Add(
+            source,
+            all.Length,
+            knownTimes.Length,
+            all.Length - knownTimes.Length,
+            Timed(all),
+            diagnostics.Values.Count(x => x.Item1 > 0),
+            diagnostics.Values.Count(x => x.Item2 > 0),
+            diagnostics.Values.Count(x => x.Item3 > 0)
+        );
+    result
+        .Tables["LogComparison"]
+        .Rows.Add(
+            source,
+            matched.Count,
+            Timed(matched),
+            Total(matched),
+            Max(matched),
+            "Matched per-file scan; acquisitions are independent"
+        );
+    var parseCoverage = Single(model, "ParseCoverage");
+    result
+        .Tables["Coverage"]
+        .Rows.Add(
+            source,
+            "Query",
+            complete ? "Complete" : "Partial",
+            NullText(fact.IsNull("ContentSha256") ? null : Text(fact, "ContentSha256")),
+            0L,
+            scanned,
+            matched.Count,
+            complete,
+            complete ? (object)DBNull.Value : Text(parseCoverage, "Reason"),
+            DBNull.Value,
+            complete ? "All parsed evidence scanned." : "Parsing or query budget left incomplete evidence."
+        );
+    result
+        .Tables["Page"]
+        .Rows.Add(
+            DBNull.Value,
+            max,
+            matched.Count > (long)skip + max,
+            DBNull.Value,
+            "Selection then source ordinal",
+            true,
+            complete
+        );
+    CheckBudget();
+    ResponseBound(result);
+    // ResponseBound serializes the result; check again so that time counts too.
+    CheckBudget();
+    return result;
+}

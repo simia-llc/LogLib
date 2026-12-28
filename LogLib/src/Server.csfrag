@@ -1,0 +1,1534 @@
+string ServerRecordGeneration()
+{
+    return "server-records-v2";
+}
+Exception SearchAgain()
+{
+    return Failure(
+        "RECORD_MODEL_CHANGED",
+        "This log was read with an older record model. Search again before opening records or moving between pages."
+    );
+}
+void AddRecordIdentity(DataSet data)
+{
+    data.Tables.Add(NewTable("RecordIdentity"));
+    data.Tables["RecordIdentity"].Rows.Add(ServerRecordGeneration(), "");
+}
+// Checks a server-log request before any source is read: tables, record identity, the
+// operation's inputs and every selected source. Returns the record hash the operation uses
+// (GetSurroundingRecords takes it from RecordIdentity).
+string CheckServerRequest(
+    string operation,
+    DataSet selection,
+    DataSet query,
+    int ordinal,
+    int radius,
+    string recordHash,
+    DataSet baseline
+)
+{
+    Validate(
+        selection,
+        new Dictionary<string, string> { { "Sources", "Sources" }, { "RecordIdentity", "RecordIdentity" } },
+        new Dictionary<string, int> { { "Sources", int.MaxValue }, { "RecordIdentity", 1 } }
+    );
+    // DataTable row counts are Int32; there is no policy maximum on Sources.
+    var sources = Table(selection, "Sources");
+    if (sources.Rows.Count == 0)
+        throw Failure("INVALID_REQUEST", "Select at least one server file.");
+    if (operation != "InvestigateServerLogs" && sources.Rows.Count != 1)
+        throw Failure("INVALID_REQUEST", "This operation requires exactly one source.");
+    if (operation == "InvestigateServerLogs")
+        ValidateQuery(query);
+    var identity = selection.Tables.Contains("RecordIdentity") ? Single(selection, "RecordIdentity") : null;
+    string requestedModel = identity == null ? "" : Text(identity, "Generation");
+    bool selectedRecord = operation == "GetServerLogRecord" || operation == "GetSurroundingRecords";
+    bool pinnedPage =
+        operation == "InvestigateServerLogs"
+        && (
+            InputInt(Single(query, "Query"), "Skip") > 0
+            || sources.AsEnumerable().Any(row => Text(row, "ExpectedContentSha256").Length > 0)
+        );
+    if ((selectedRecord || pinnedPage || requestedModel.Length > 0) && requestedModel != ServerRecordGeneration())
+        throw SearchAgain();
+    if (operation == "GetSurroundingRecords")
+        recordHash = identity == null ? "" : Text(identity, "RecordHash");
+    if (selectedRecord && !ValidHash(recordHash))
+        throw Failure("INVALID_REQUEST", "An exact record hash is required. Search again and select the record.");
+    if (operation == "GetServerLogRecord")
+        Range(ordinal, 1, Int32.MaxValue);
+    if (operation == "GetSurroundingRecords")
+    {
+        Range(ordinal, 1, Int32.MaxValue);
+        Range(radius, 0, (int)Limit("MaxRadius"));
+    }
+    if (operation == "CheckServerLog")
+    {
+        Validate(
+            baseline,
+            new Dictionary<string, string> { { "Baseline", "Baseline" } },
+            new Dictionary<string, int> { { "Baseline", 1 } }
+        );
+        var table = Table(baseline, "Baseline");
+        if (
+            table.Rows.Count == 1
+            && (
+                InputLong(table.Rows[0], "Bytes") < 0
+                || InputLong(table.Rows[0], "Bytes") > Limit("MaxFileBytes")
+                || InputInt(table.Rows[0], "Records") < 0
+                || !ValidHash(Text(table.Rows[0], "ContentSha256"))
+            )
+        )
+            throw Failure("INVALID_REQUEST", "Invalid watch baseline.");
+    }
+    var seen = new HashSet<string>();
+    foreach (DataRow source in sources.Rows)
+    {
+        string plugin = Text(source, "Plugin"),
+            folder = Text(source, "Folder"),
+            path = Text(source, "Path"),
+            expected = Text(source, "ExpectedContentSha256");
+        Location(plugin, folder, path, true);
+        string id = SourceId(plugin, folder, path);
+        if (Text(source, "SourceId") != id || !seen.Add(id))
+            throw Failure("INVALID_REQUEST", "Invalid or duplicate canonical source identity.");
+        if (expected.Length > 0 && !ValidHash(expected))
+            throw Failure("INVALID_REQUEST", "Invalid selected source hash.");
+        if (
+            (
+                operation == "GetServerLogRecord"
+                || operation == "GetSurroundingRecords"
+                || operation == "ResolveLogDownload"
+            )
+            && expected.Length == 0
+        )
+            throw Failure("INVALID_REQUEST", "The copy you opened needs its file hash.");
+        if (
+            operation == "CheckServerLog"
+            && baseline.Tables["Baseline"].Rows.Count == 1
+            && !String.Equals(
+                expected,
+                Text(baseline.Tables["Baseline"].Rows[0], "ContentSha256"),
+                StringComparison.OrdinalIgnoreCase
+            )
+        )
+            throw Failure("INVALID_REQUEST", "Baseline must match the accepted selection.");
+    }
+    return recordHash;
+}
+DataSet ServerLogs(
+    string operation,
+    DataSet selection,
+    DataSet query,
+    int ordinal,
+    int radius,
+    string recordHash,
+    bool refresh,
+    DataSet baseline,
+    string principal,
+    string generation,
+    Func<bool> authorize,
+    Func<
+        string,
+        DataSet,
+        (
+            DataSet Data,
+            string Bytes,
+            bool Success,
+            string Code,
+            string Message,
+            bool Retryable,
+            bool Uncertain,
+            string Cursor
+        )
+    > ferry,
+    Func<string, DataSet> storageRead = null,
+    Action<string, byte[], string> storageWrite = null,
+    Func<string, string, DataSet> storageMaintain = null,
+    Func<string, long, int, DataSet> storageRange = null
+)
+{
+    if (!authorize())
+        throw Failure("ACCESS_DENIED", "Evidence access requires Security Manager or existing LogView membership.");
+    recordHash = CheckServerRequest(operation, selection, query, ordinal, radius, recordHash, baseline);
+    var sources = Table(selection, "Sources");
+    int sourceCalls = 0,
+        cacheReads = 0,
+        cacheWrites = 0,
+        parserInvocations = 0;
+    long cacheReadBytes = 0,
+        cacheWriteBytes = 0;
+    double acquisitionMs = 0,
+        parseMs = 0,
+        packMs = 0,
+        readMs = 0,
+        writeMs = 0,
+        queryMs = 0;
+    var originalStorageRead = storageRead;
+    var originalStorageWrite = storageWrite;
+    var originalStorageRange = storageRange;
+    if (originalStorageRead != null)
+        storageRead = key =>
+        {
+            var watch = Stopwatch.StartNew();
+            cacheReads++;
+            try
+            {
+                var result = originalStorageRead(key);
+                if (result != null)
+                    cacheReadBytes += ((byte[])Single(result, "Acquisition")["Bytes"]).LongLength;
+                return result;
+            }
+            finally
+            {
+                readMs += watch.Elapsed.TotalMilliseconds;
+            }
+        };
+    if (originalStorageWrite != null)
+        storageWrite = (key, bytes, hash) =>
+        {
+            var watch = Stopwatch.StartNew();
+            cacheWrites++;
+            try
+            {
+                originalStorageWrite(key, bytes, hash);
+                cacheWriteBytes += bytes.LongLength;
+            }
+            finally
+            {
+                writeMs += watch.Elapsed.TotalMilliseconds;
+            }
+        };
+    if (originalStorageRange != null)
+        storageRange = (key, offset, length) =>
+        {
+            var watch = Stopwatch.StartNew();
+            cacheReads++;
+            try
+            {
+                var result = originalStorageRange(key, offset, length);
+                if (result != null)
+                    cacheReadBytes += ((byte[])Single(result, "Acquisition")["Bytes"]).LongLength;
+                return result;
+            }
+            finally
+            {
+                readMs += watch.Elapsed.TotalMilliseconds;
+            }
+        };
+    var diagnostics = NewTable("SnapshotDiagnostics");
+    long acquiredBytes = 0;
+    var timer = Stopwatch.StartNew();
+    var aggregate = NewSet(
+        "Records",
+        "Coverage",
+        "Summary",
+        "Groups",
+        "ErrorTypes",
+        "Hotspots",
+        "FileFacts",
+        "ActivityStats",
+        "LogComparison",
+        "Cache",
+        "Page",
+        "ErrorData",
+        "RecordFacts",
+        "FileCoverageFacts"
+    );
+    void RememberFailure(string sourceId, Exception error)
+    {
+        string code = Convert.ToString(error.Data["LogLib.Code"]);
+        aggregate
+            .Tables["ErrorData"]
+            .Rows.Add(
+                sourceId,
+                "Acquisition",
+                code.Length == 0 ? "SOURCE_FAILURE" : code,
+                error.Data["LogLib.ProviderCode"] ?? DBNull.Value,
+                "Source acquisition failed; inspect provider and snapshot recovery facts.",
+                Flag(error, "LogLib.Retryable"),
+                Flag(error, "LogLib.Uncertain"),
+                error.Data["LogLib.CleanupCode"] ?? DBNull.Value,
+                error.Data["LogLib.SnapshotId"] ?? DBNull.Value
+            );
+    }
+    DataSet WithErrors(DataSet result)
+    {
+        result.Tables.Add(aggregate.Tables["ErrorData"].Copy());
+        if (!result.Tables.Contains("SnapshotDiagnostics"))
+            result.Tables.Add(diagnostics.Copy());
+        return result;
+    }
+    // Cache-layer failures never fail the investigation: the original source is still
+    // readable. Each one is reported with its provider facts. A verified integrity
+    // failure of saved evidence is the one exception; it is refused, not hidden.
+    void CacheFailure(object sourceId, string stage, Exception error, string message)
+    {
+        string code = Convert.ToString(error.Data["LogLib.Code"]);
+        AddErrorRow(
+            aggregate.Tables["ErrorData"],
+            sourceId,
+            stage,
+            code.Length == 0 ? "STORAGE_FAILURE" : code,
+            error,
+            message
+        );
+    }
+    // A queued wait that hit WaitMilliseconds (BUSY from Cached or StorageLease) is never
+    // tolerated as a cache failure: falling back would queue again on the same identity.
+    bool LockWait(Exception error)
+    {
+        return Flag(error, "LogLib.LockWait");
+    }
+    bool Tolerable(Exception error)
+    {
+        return !LockWait(error)
+            && (
+                !(error is InvalidOperationException)
+                || Convert.ToString(error.Data["LogLib.Code"]) != "INTEGRITY_FAILURE"
+            );
+    }
+    if (operation != "ResolveLogDownload")
+        try
+        {
+            SweepSavedCache(principal, storageRead, storageWrite, storageMaintain, (sourceId, error) =>
+                CacheFailure(
+                    sourceId,
+                    "CacheCleanup",
+                    error,
+                    "Lazy cleanup skipped one saved snapshot; the next cleanup retries it."
+                )
+            );
+        }
+        catch (Exception error)
+        {
+            CacheFailure(
+                DBNull.Value,
+                "CacheCleanup",
+                error,
+                "Lazy cache cleanup is pending; the current complete search can continue."
+            );
+        }
+    int matchedTotal = 0,
+        remainingSkip = operation == "InvestigateServerLogs" ? InputInt(query.Tables["Query"].Rows[0], "Skip") : 0;
+    int maxRows = operation == "InvestigateServerLogs" ? InputInt(query.Tables["Query"].Rows[0], "MaxRows") : 1;
+    bool complete = true;
+    int requestedSkip = remainingSkip;
+    // Skipping a file on a later page would shift every following row onto the wrong
+    // page, so a later page fails instead; the first page reports the file as Partial.
+    void PagingGuard(string code)
+    {
+        if (requestedSkip > 0)
+            throw Failure(
+                code,
+                "A selected file could not be searched while moving to a later page, so this page would be misaligned. Search again from the first page."
+            );
+    }
+    // In a multi-file investigation a file whose queued wait timed out is reported
+    // Partial; the other files' evidence is still returned.
+    void SkipBusy(string sourceId, string expectedHash, Exception error)
+    {
+        PagingGuard("BUSY");
+        complete = false;
+        aggregate
+            .Tables["Coverage"]
+            .Rows.Add(
+                sourceId,
+                "Acquisition",
+                "Partial",
+                expectedHash.Length > 0 ? (object)expectedHash : DBNull.Value,
+                0L,
+                0,
+                0,
+                false,
+                "Another request held this file past the wait limit",
+                "BUSY",
+                "Not searched: another request was reading this file. Search it again shortly."
+            );
+        AddErrorRow(
+            aggregate.Tables["ErrorData"],
+            sourceId,
+            "Acquisition",
+            "BUSY",
+            error,
+            "Another request held this file past the wait limit; this file was not searched."
+        );
+    }
+    foreach (DataRow source in sources.Rows)
+    {
+        if (!authorize())
+            throw Failure("ACCESS_DENIED", "Evidence authority changed before the next source acquisition.");
+        string plugin = Text(source, "Plugin"),
+            folder = Text(source, "Folder"),
+            path = Text(source, "Path"),
+            id = Text(source, "SourceId"),
+            expected = Text(source, "ExpectedContentSha256").ToLowerInvariant();
+        string Identity(string contentHash)
+        {
+            return id + ":" + contentHash + ":expanded-tables-v1";
+        }
+        DataSet expanded = null;
+        string reuse = "source",
+            retention = "";
+        byte[] savedSource = null;
+        // A read of the exact pinned hash may be answered from memory or the saved snapshot.
+        bool pinnedRead =
+            !refresh
+            && expected.Length > 0
+            && new[] { "InvestigateServerLogs", "GetServerLogRecord", "GetSurroundingRecords" }.Contains(operation);
+        if (pinnedRead)
+            expanded = CachedSnapshot(
+                principal,
+                generation,
+                Identity(expected),
+                authorize,
+                NowMilliseconds,
+                () => DateTime.UtcNow
+            );
+        // Overall deadline: after InvestigationMilliseconds no further file needing source
+        // or storage work is started (a file already open in memory costs nothing and is
+        // still searched). Later files are reported unsearched, so a stalled dependency
+        // cannot hold one request indefinitely across many files.
+        // Past the deadline a memory hit stays memory-only: no storage lease and no retention touch.
+        bool pastDeadline =
+            operation == "InvestigateServerLogs" && timer.ElapsedMilliseconds >= Limit("InvestigationMilliseconds");
+        if (pastDeadline && expanded == null)
+        {
+            PagingGuard("LIMIT_REACHED");
+            complete = false;
+            aggregate
+                .Tables["Coverage"]
+                .Rows.Add(
+                    id,
+                    "Query",
+                    "Partial",
+                    expected.Length > 0 ? (object)expected : DBNull.Value,
+                    0L,
+                    0,
+                    0,
+                    false,
+                    "Investigation time limit reached before this file",
+                    "LIMIT_REACHED",
+                    "Not searched: the investigation reached its time limit. Search this file again; files already read are reused."
+                );
+            continue;
+        }
+        // Saved state of the pinned hash, checked before any reuse or touch: fresh,
+        // missing, expired (deleted now) or retained (expired but kept).
+        string savedState = storageRead == null ? "missing" : "fresh";
+        DateTime? savedUse = null;
+        bool savedChecked = false;
+        if (expanded == null && storageRead != null && storageMaintain != null && pinnedRead)
+        {
+            try
+            {
+                savedChecked = true;
+                savedUse = SavedLastUse(StorageRoot(principal, id, expected), storageMaintain);
+                savedState = SavedStateAt(savedUse);
+                if (savedState == "expired")
+                    savedState = ExpireSavedSnapshot(
+                        principal,
+                        id,
+                        expected,
+                        storageRead,
+                        storageMaintain,
+                        storageWrite,
+                        "expired"
+                    );
+            }
+            catch (Exception error) when (Tolerable(error))
+            {
+                savedState = "unavailable";
+                CacheFailure(
+                    id,
+                    "CacheExpiry",
+                    error,
+                    "Saved cache state could not be checked; the original source is read instead."
+                );
+            }
+        }
+        bool savedExpired = savedState == "expired" || savedState == "retained";
+        Action releaseSource;
+        try
+        {
+            releaseSource = pastDeadline ? (Action)(() => { }) : StorageLease(principal, id, false);
+        }
+        catch (Exception error) when (operation == "InvestigateServerLogs" && LockWait(error))
+        {
+            SkipBusy(id, expected, error);
+            continue;
+        }
+        try
+        {
+            sourceCalls = cacheReads = cacheWrites = parserInvocations = 0;
+            cacheReadBytes = cacheWriteBytes = 0;
+            acquisitionMs = parseMs = packMs = readMs = writeMs = queryMs = 0;
+            if (expanded != null)
+                reuse = "memory";
+            if (expanded == null && savedState == "fresh" && pinnedRead && storageRead != null)
+            {
+                try
+                {
+                    bool available = EnterSavedSnapshot(
+                        principal,
+                        id,
+                        expected,
+                        storageRead,
+                        storageWrite,
+                        storageMaintain
+                    );
+                    var saved = available
+                        ? LoadSavedExpansion(
+                            principal,
+                            id,
+                            expected,
+                            storageRead,
+                            storageRange,
+                            operation == "InvestigateServerLogs" ? 1 : Math.Max(1, ordinal - radius),
+                            operation == "InvestigateServerLogs"
+                                ? Int32.MaxValue
+                                : (int)Math.Min(Int32.MaxValue, (long)ordinal + radius)
+                        )
+                        : null;
+                    if (saved != null)
+                    {
+                        saved.ExtendedProperties["Durable"] = true;
+                        if (
+                            saved.ExtendedProperties["Selective"] is bool
+                            && (bool)saved.ExtendedProperties["Selective"]
+                        )
+                        {
+                            expanded = saved;
+                            var cache = NewTable("Cache");
+                            expanded.Tables.Add(cache);
+                            cache.Rows.Add(
+                                id,
+                                true,
+                                false,
+                                DateTime.UtcNow,
+                                DateTime.UtcNow,
+                                DateTime.UtcNow.AddSeconds(Limit("CacheSeconds")),
+                                "Saved snapshot; original source not reread.",
+                                Convert.ToInt64(Single(saved, "File")["AccountedBytes"]),
+                                "Indexed record window; not admitted as a complete memory expansion"
+                            );
+                        }
+                        else
+                            expanded = Cached(
+                                principal,
+                                generation,
+                                Identity(expected),
+                                false,
+                                true,
+                                () => saved,
+                                authorize,
+                                NowMilliseconds,
+                                () => DateTime.UtcNow
+                            );
+                        reuse = "disk";
+                    }
+                    else if (available)
+                    {
+                        savedSource = LoadSavedSource(principal, id, expected, storageRead);
+                        if (savedSource != null)
+                            reuse = "saved-source";
+                    }
+                }
+                catch (Exception error) when (Tolerable(error))
+                {
+                    expanded = null;
+                    savedSource = null;
+                    reuse = "source";
+                    savedState = "unavailable";
+                    CacheFailure(
+                        id,
+                        "CacheRead",
+                        error,
+                        "The saved copy could not be read; the original source is read instead."
+                    );
+                }
+            }
+            bool snapshotHit = expanded != null;
+            DataSet acquisition = null;
+            try
+            {
+                if (!snapshotHit && savedSource == null)
+                {
+                    var acquireClock = Stopwatch.StartNew();
+                    acquisition = ReadFerry(
+                        (op, request) =>
+                        {
+                            sourceCalls++;
+                            return ferry(op, request);
+                        },
+                        plugin,
+                        folder,
+                        path
+                    );
+                    acquisitionMs = acquireClock.Elapsed.TotalMilliseconds;
+                }
+                else if (savedSource != null)
+                {
+                    acquisition = new DataSet();
+                    var t = acquisition.Tables.Add("Acquisition");
+                    t.Columns.Add("Bytes", typeof(byte[]));
+                    t.Columns.Add("ContentSha256", typeof(string));
+                    t.Columns.Add("CleanupCode", typeof(string));
+                    t.Columns.Add("CleanupUncertain", typeof(bool));
+                    t.Columns.Add("SnapshotId", typeof(string));
+                    t.Rows.Add(savedSource, expected, "", false, "");
+                }
+            }
+            catch (Exception error)
+            {
+                string code = Convert.ToString(error.Data["LogLib.Code"]);
+                if (operation == "CheckServerLog" && code == "NOT_FOUND")
+                {
+                    var missing = NewSet("Watch", "Coverage", "Cache");
+                    missing
+                        .Tables["Watch"]
+                        .Rows.Add(
+                            id,
+                            "missing",
+                            "Verified provider failure",
+                            expected,
+                            DBNull.Value,
+                            DBNull.Value,
+                            DBNull.Value,
+                            DBNull.Value,
+                            false,
+                            ""
+                        );
+                    RememberFailure(id, error);
+                    missing
+                        .Tables["Coverage"]
+                        .Rows.Add(
+                            id,
+                            "Read",
+                            "Missing",
+                            DBNull.Value,
+                            0L,
+                            0,
+                            0,
+                            false,
+                            DBNull.Value,
+                            "NOT_FOUND",
+                            "Caller baseline is unchanged."
+                        );
+                    return WithErrors(missing);
+                }
+                if (operation != "InvestigateServerLogs" || code == "ACCESS_DENIED" || code == "INTEGRITY_FAILURE")
+                    throw;
+                PagingGuard(code.Length == 0 ? "SOURCE_FAILURE" : code);
+                RememberFailure(id, error);
+                complete = false;
+                aggregate
+                    .Tables["Coverage"]
+                    .Rows.Add(
+                        id,
+                        "Acquisition",
+                        "Failed",
+                        DBNull.Value,
+                        0L,
+                        0,
+                        0,
+                        false,
+                        error.Message,
+                        code.Length == 0 ? "SOURCE_FAILURE" : code,
+                        "Source acquisition failed; independent files can still succeed."
+                    );
+                continue;
+            }
+            var acquired = acquisition == null ? null : acquisition.Tables["Acquisition"].Rows[0];
+            var bytes = acquired == null ? null : (byte[])acquired["Bytes"];
+            string hash = snapshotHit
+                ? Text(Single(expanded, "File"), "ContentSha256")
+                : (string)acquired["ContentSha256"];
+            long byteLength = snapshotHit ? (long)Single(expanded, "Snapshot")["ByteLength"] : bytes.LongLength;
+            acquiredBytes += byteLength;
+            if (!authorize())
+                throw Failure("ACCESS_DENIED", "Current principal is no longer authorized.");
+            bool pinned = operation != "CheckServerLog" && !refresh && expected.Length > 0;
+            // Record detail is pinned by ordinal and the complete parsed-record hash below.
+            // File-scoped operations still require the original whole-file snapshot.
+            bool changedRecordSource = operation == "GetServerLogRecord" && hash != expected;
+            // Keep "ten idle minutes" in step with Limit("CacheSeconds").
+            if (pinned && hash != expected && operation != "GetServerLogRecord")
+                throw Failure(
+                    "SOURCE_CHANGED",
+                    (savedExpired ? "Saved cache expired after ten idle minutes. " : "")
+                        + "This log has changed since it was opened. Choose Refresh to read its current contents."
+                );
+            if (acquired != null && Text(acquired, "CleanupCode").Length > 0)
+            {
+                complete = false;
+                aggregate
+                    .Tables["Coverage"]
+                    .Rows.Add(
+                        id,
+                        "SnapshotCleanup",
+                        "Partial",
+                        hash,
+                        byteLength,
+                        0,
+                        0,
+                        false,
+                        "Cleanup pending",
+                        Text(acquired, "CleanupCode"),
+                        "Transient snapshot requires reconciliation/cleanup; acquisition is not replayed."
+                    );
+                aggregate
+                    .Tables["ErrorData"]
+                    .Rows.Add(
+                        id,
+                        "SnapshotCleanup",
+                        "SNAPSHOT_CLEANUP_FAILED",
+                        DBNull.Value,
+                        "Verified content acquired, but snapshot cleanup is incomplete.",
+                        false,
+                        (bool)acquired["CleanupUncertain"],
+                        Text(acquired, "CleanupCode"),
+                        Text(acquired, "SnapshotId")
+                    );
+            }
+            if (operation == "ResolveLogDownload")
+            {
+                // Downloading original evidence requires verified bytes, not a successful parser or cache fill.
+                var download = NewSet("DownloadSource", "Scope", "Coverage");
+                download
+                    .Tables["DownloadSource"]
+                    .Rows.Add(id, plugin, folder, path, hash, byteLength, path.Split('/').Last());
+                foreach (DataRow row in aggregate.Tables["Coverage"].Rows)
+                    download.Tables["Coverage"].ImportRow(row);
+                return WithErrors(download);
+            }
+            var options = NewSet("ParseOptions");
+            options.Tables[0].Rows.Add(id, path.Split('/').Last(), hash);
+            // One complete expansion is shared by all filters, pages and details.
+            // Batches bound the working model; compact parsed tables bound retention.
+            var perQuery = operation == "InvestigateServerLogs" ? query.Copy() : null;
+            if (perQuery != null)
+            {
+                perQuery.Tables["Query"].Rows[0]["Skip"] = remainingSkip;
+                perQuery.Tables["Query"].Rows[0]["MaxRows"] = maxRows;
+            }
+            int first = operation == "CheckServerLog" ? Int32.MaxValue : Math.Max(1, ordinal - radius);
+            int last =
+                operation == "CheckServerLog" ? Int32.MaxValue : (int)Math.Min(Int32.MaxValue, (long)ordinal + radius);
+            DataSet coldResult = null;
+            // Saved state of the hash actually acquired. Reuse, save and touch only a fresh or
+            // missing snapshot; never revive an expired one. Read-only: this request already
+            // holds the source's read lease, so it cannot delete here.
+            // Every path without a stat for this exact hash (an unpinned or changed hash, Refresh,
+            // CheckServerLog) stats it now; nothing saved is reused or extended unchecked.
+            string hashState = savedState == "expired" ? "missing" : savedState;
+            DateTime? hashUse = savedState == "expired" ? null : savedUse;
+            bool hashChecked = savedChecked && hash == expected;
+            if (!hashChecked && storageRead != null && storageMaintain != null && !snapshotHit)
+            {
+                try
+                {
+                    hashUse = SavedLastUse(StorageRoot(principal, id, hash), storageMaintain);
+                    hashState = SavedStateAt(hashUse);
+                }
+                catch (Exception error) when (Tolerable(error))
+                {
+                    hashState = "unavailable";
+                    CacheFailure(
+                        id,
+                        "CacheExpiry",
+                        error,
+                        "Saved cache state could not be checked; the current source is used without the saved copy."
+                    );
+                }
+            }
+            else if (!hashChecked && storageRead != null && !snapshotHit)
+                hashState = "fresh";
+            bool retainable = hashState == "fresh" || hashState == "missing";
+            // Keep "ten idle minutes" in step with Limit("CacheSeconds").
+            if (!retainable && hashState != "unavailable" && hash != expected)
+                retention =
+                    "Saved cache expired after ten idle minutes; lazy cleanup removes it before it is saved again.";
+            DataSet Fill()
+            {
+                try
+                {
+                    if (storageRead != null && hashState == "fresh")
+                    {
+                        DataSet saved = null;
+                        try
+                        {
+                            saved = EnterSavedSnapshot(principal, id, hash, storageRead, storageWrite, storageMaintain)
+                                ? LoadSavedExpansion(principal, id, hash, storageRead)
+                                : null;
+                        }
+                        catch (Exception error) when (Tolerable(error))
+                        {
+                            CacheFailure(
+                                id,
+                                "CacheRead",
+                                error,
+                                "The saved copy could not be read; the current source is parsed instead."
+                            );
+                        }
+                        if (saved != null)
+                        {
+                            if ((long)Single(saved, "Snapshot")["ByteLength"] != byteLength)
+                                throw Failure(
+                                    "INTEGRITY_FAILURE",
+                                    "Current acquisition and saved snapshot sizes differ."
+                                );
+                            saved.ExtendedProperties["Durable"] = true;
+                            reuse = "source+disk";
+                            retention = "Current contents accepted; compatible saved expansion reused.";
+                            return saved;
+                        }
+                    }
+                    using (var stream = new MemoryStream(bytes, false))
+                    using (var reader = new StreamReader(stream, new UTF8Encoding(false, true), true))
+                    {
+                        DataSet expansion = null;
+                        DataSet Traverse(Func<DataSet, bool> consume)
+                        {
+                            var parseClock = Stopwatch.StartNew();
+                            double queryBefore = queryMs;
+                            parserInvocations++;
+                            expansion = ExpandFile(
+                                reader,
+                                options,
+                                batch =>
+                                {
+                                    var queryClock = Stopwatch.StartNew();
+                                    try
+                                    {
+                                        return consume(batch);
+                                    }
+                                    finally
+                                    {
+                                        queryMs += queryClock.Elapsed.TotalMilliseconds;
+                                    }
+                                },
+                                Limit("CacheEntryBytes"),
+                                perQuery != null || operation == "CheckServerLog"
+                            );
+                            parseMs += Math.Max(0, parseClock.Elapsed.TotalMilliseconds - (queryMs - queryBefore));
+                            return expansion;
+                        }
+                        coldResult =
+                            perQuery != null ? QueryBatches(Traverse, perQuery) : RangeBatches(Traverse, first, last);
+                        var snapshotFacts = expansion.Tables.Add("Snapshot");
+                        snapshotFacts.Columns.Add("ByteLength", typeof(long));
+                        snapshotFacts.Rows.Add(byteLength);
+                        if (storageRead != null && storageWrite != null && retainable)
+                        {
+                            Func<string, DataSet> stat = null;
+                            if (storageMaintain != null)
+                                stat = key => storageMaintain("stat", key);
+                            try
+                            {
+                                var packClock = Stopwatch.StartNew();
+                                double ioBefore = readMs + writeMs;
+                                SaveSnapshot(principal, id, hash, bytes, expansion, storageRead, storageWrite, stat);
+                                packMs += Math.Max(
+                                    0,
+                                    packClock.Elapsed.TotalMilliseconds - (readMs + writeMs - ioBefore)
+                                );
+                                expansion.ExtendedProperties["Durable"] = true;
+                                retention = "Saved for reuse";
+                                if (hashState == "missing")
+                                    hashUse = DateTime.UtcNow;
+                            }
+                            catch (Exception error)
+                            {
+                                retention =
+                                    "Not saved: "
+                                    + ProviderOrCode(error)
+                                    + "; "
+                                    + error.Message;
+                                // A size-policy refusal is explained by the receipt alone; every other
+                                // save failure is reported with its recovery facts.
+                                if (Convert.ToString(error.Data["LogLib.Code"]) != "LIMIT_REACHED")
+                                    CacheFailure(
+                                        id,
+                                        "Retention",
+                                        error,
+                                        "The complete result was not saved for reuse; it remains valid. Reconcile an uncertain save by its SnapshotId before saving again."
+                                    );
+                            }
+                        }
+                        return expansion;
+                    }
+                }
+                catch (DecoderFallbackException)
+                {
+                    throw Failure("PARSE_FAILURE", "Source bytes contain invalid text encoding.");
+                }
+            }
+            // bytes/ferry/session are request-only closures. Cached never stores the fill/authorize delegates.
+            // Refresh accepts verified current identity. Unchanged current bytes can reuse their complete parsed model.
+            if (expanded == null)
+                expanded = Cached(
+                    principal,
+                    generation,
+                    Identity(hash),
+                    false,
+                    true,
+                    Fill,
+                    authorize,
+                    NowMilliseconds,
+                    () => DateTime.UtcNow
+                );
+            if (
+                storageMaintain != null
+                && retainable
+                && !pastDeadline
+                && expanded.ExtendedProperties["Durable"] is bool
+                && (bool)expanded.ExtendedProperties["Durable"]
+            )
+            {
+                // A memory hit has no stat this request; the touch uses the last use remembered
+                // on this server and never extends a snapshot past its lifetime.
+                var touched = TouchSnapshot(
+                    principal,
+                    id,
+                    hash,
+                    storageMaintain,
+                    snapshotHit && reuse == "memory" ? (DateTime?)null : hashUse
+                );
+                foreach (DataRow row in touched.Errors.Rows)
+                    aggregate.Tables["ErrorData"].ImportRow(row);
+                if (touched.Note.Length > 0)
+                    retention = retention.Length > 0 ? retention + " " + touched.Note : touched.Note;
+            }
+            // Keep "ten idle minutes" in step with Limit("CacheSeconds").
+            if (savedExpired)
+                retention =
+                    "Saved cache expired after ten idle minutes; original-source recovery was required. " + retention;
+            expanded.ExtendedProperties["CachePrincipal"] = principal;
+            var savedQueryClock = Stopwatch.StartNew();
+            var model = coldResult
+                ?? (
+                    perQuery != null
+                        ? QueryBatches(
+                            consume =>
+                                VisitExpansion(
+                                    expanded,
+                                    consume,
+                                    1,
+                                    Int32.MaxValue,
+                                    true,
+                                    Text(perQuery.Tables["Query"].Rows[0], "Text").Length > 0
+                                ),
+                            perQuery
+                        )
+                        : RangeBatches(consume => VisitExpansion(expanded, consume, first, last), first, last)
+                );
+            queryMs += savedQueryClock.Elapsed.TotalMilliseconds;
+            diagnostics.Rows.Add(
+                id,
+                reuse,
+                sourceCalls,
+                cacheReads,
+                cacheWrites,
+                cacheReadBytes,
+                cacheWriteBytes,
+                parserInvocations,
+                expanded.ExtendedProperties["DetailParses"] is int
+                    ? (int)expanded.ExtendedProperties["DetailParses"]
+                    : 0,
+                expanded.ExtendedProperties["DetailCacheHits"] is int
+                    ? (int)expanded.ExtendedProperties["DetailCacheHits"]
+                    : 0,
+                byteLength,
+                Convert.ToInt64(Single(expanded, "File")["AccountedBytes"]),
+                Convert.ToDecimal(acquisitionMs),
+                Convert.ToDecimal(parseMs),
+                Convert.ToDecimal(packMs),
+                Convert.ToDecimal(readMs),
+                Convert.ToDecimal(writeMs),
+                Convert.ToDecimal(queryMs),
+                retention
+            );
+            foreach (DataRow row in expanded.Tables["Cache"].Rows)
+            {
+                if (sourceCalls == 0)
+                    row["Freshness"] = "Accepted snapshot; original source not reread. Refresh for current contents.";
+                row["Reason"] =
+                    reuse == "disk"
+                        ? "Saved expansion reused; zero original-source calls and zero full-file XML parser calls"
+                    : reuse == "saved-source"
+                        ? "Rebuilt expansion from saved source; zero original-source calls. " + retention
+                    : Text(row, "Reason") + (retention.Length > 0 ? "; " + retention : "");
+                if (reuse == "disk" && retention.Length > 0)
+                    row["Reason"] = Text(row, "Reason") + "; " + retention;
+                aggregate.Tables["Cache"].ImportRow(row);
+            }
+            if (operation == "CheckServerLog")
+            {
+                var watch = NewSet("Watch", "Coverage", "Cache");
+                string change = "initial";
+                object added = DBNull.Value;
+                var table = baseline.Tables["Baseline"];
+                if (table.Rows.Count == 1)
+                {
+                    var old = table.Rows[0];
+                    long oldLength = InputLong(old, "Bytes");
+                    if (hash == Text(old, "ContentSha256").ToLowerInvariant())
+                        change = "unchanged";
+                    else if (byteLength < oldLength)
+                        change = "truncate";
+                    else if (byteLength > oldLength)
+                    {
+                        using (var sha = SHA256.Create())
+                        {
+                            string prefixHash = BitConverter
+                                .ToString(sha.ComputeHash(bytes, 0, (int)oldLength))
+                                .Replace("-", "")
+                                .ToLowerInvariant();
+                            change = prefixHash == Text(old, "ContentSha256").ToLowerInvariant() ? "append" : "rewrite";
+                        }
+                        if (change == "append")
+                        {
+                            DataSet prefix;
+                            using (var stream = new MemoryStream(bytes, 0, (int)oldLength, false))
+                            using (var reader = new StreamReader(stream, new UTF8Encoding(false, true), true))
+                                prefix = StreamRange(reader, options, Int32.MaxValue, Int32.MaxValue);
+                            if ((bool)Single(prefix, "Schema")["Complete"] && (bool)Single(model, "Schema")["Complete"])
+                                added =
+                                    (int)Single(model, "ParseCoverage")["Records"]
+                                    - (int)Single(prefix, "ParseCoverage")["Records"];
+                        }
+                    }
+                    else
+                        change = "rewrite";
+                }
+                bool parsedComplete = (bool)Single(model, "Schema")["Complete"];
+                int counted = (int)Single(model, "ParseCoverage")["Records"];
+                watch
+                    .Tables["Watch"]
+                    .Rows.Add(
+                        id,
+                        change,
+                        "SHA256 full content and growth prefix",
+                        expected,
+                        hash,
+                        byteLength,
+                        parsedComplete ? (object)counted : DBNull.Value,
+                        added,
+                        parsedComplete,
+                        ""
+                    );
+                // Records counts every ordinal, including skipped oversized records, so growth stays exact.
+                watch
+                    .Tables["Coverage"]
+                    .Rows.Add(
+                        id,
+                        "Watch",
+                        parsedComplete ? "Complete" : "Partial",
+                        hash,
+                        byteLength,
+                        counted,
+                        counted,
+                        parsedComplete,
+                        parsedComplete ? (object)DBNull.Value : Text(Single(model, "ParseCoverage"), "Reason"),
+                        DBNull.Value,
+                        "Source identity reported without replacing caller selection."
+                            + (
+                                SkippedRecords(Single(model, "ParseCoverage"))
+                                    ? " " + Text(Single(model, "ParseCoverage"), "Reason")
+                                    : ""
+                            )
+                    );
+                foreach (DataRow row in aggregate.Tables["Cache"].Rows)
+                    watch.Tables["Cache"].ImportRow(row);
+                foreach (DataRow row in aggregate.Tables["Coverage"].Rows)
+                    watch.Tables["Coverage"].ImportRow(row);
+                return WithErrors(watch);
+            }
+            if (operation == "GetServerLogRecord" || operation == "GetSurroundingRecords")
+            {
+                var record = model.Tables["Records"].AsEnumerable().FirstOrDefault(x => (int)x["Ordinal"] == ordinal);
+                // Every ordinal in the requested range that the scan kept has a row, so a missing
+                // ordinal inside a scan that skipped records is a skipped oversized record.
+                var scanCoverage = Single(model, "ParseCoverage");
+                int scannedRecords = (int)scanCoverage["Records"];
+                bool withSkips = SkippedRecords(scanCoverage);
+                var present = new HashSet<int>(model.Tables["Records"].AsEnumerable().Select(x => (int)x["Ordinal"]));
+                var skippedInRange = new List<int>();
+                if (withSkips)
+                    for (
+                        long n = Math.Max(1L, (long)ordinal - radius);
+                        n <= Math.Min((long)scannedRecords, (long)ordinal + radius);
+                        n++
+                    )
+                        if (!present.Contains((int)n))
+                            skippedInRange.Add((int)n);
+                if (record == null && skippedInRange.Contains(ordinal))
+                    throw Failure(
+                        "LIMIT_REACHED",
+                        "Record "
+                            + ordinal.ToString(CultureInfo.InvariantCulture)
+                            + " is larger than MaxRecordChars ("
+                            + Limit("MaxRecordChars").ToString("N0", CultureInfo.InvariantCulture)
+                            + " characters), so the scan skipped it and it cannot be shown. Download the original file to read it."
+                    );
+                if (record == null && !skippedInRange.Contains(ordinal))
+                    throw Failure(
+                        changedRecordSource ? "SOURCE_CHANGED" : "NOT_FOUND",
+                        "Selected ordinal was not parsed; refresh the results to select current evidence."
+                    );
+                if (Text(record, "RecordHash") != recordHash.ToLowerInvariant())
+                    throw Failure("SOURCE_CHANGED", "Selected record identity does not match.");
+                var detail =
+                    operation == "GetServerLogRecord"
+                        ? NewSet(
+                            "Detail",
+                            "Exceptions",
+                            "ExceptionFrames",
+                            "DiagnosticNodes",
+                            "NodeAttributes",
+                            "Metrics",
+                            "ReferenceValues",
+                            "ExceptionTexts",
+                            "Coverage",
+                            "Cache",
+                            "RecordFacts"
+                        )
+                        : NewSet("Records", "Coverage", "Cache", "RecordFacts");
+                if (operation == "GetServerLogRecord")
+                {
+                    detail
+                        .Tables["Detail"]
+                        .Rows.Add(
+                            id,
+                            hash,
+                            Text(record, "RecordHash"),
+                            ordinal,
+                            RenderRecord(model, ordinal),
+                            "Parsed representation; loglib.record.v1",
+                            false,
+                            snapshotHit
+                                    ? "From the opened log snapshot. Refresh the search to include later source changes."
+                                : changedRecordSource
+                                    ? "The file changed since this search. The selected ordinal and record SHA-256 still match exactly. Detail comes from the current verified file; search results retain their original snapshot."
+                                : "Recorded nodes, text and attributes; original bytes transfer through Ferry."
+                        );
+                    foreach (var name in new[] { "Exceptions", "ExceptionFrames", "Metrics", "ReferenceValues" })
+                    foreach (var row in model.Tables[name].AsEnumerable().Where(x => (int)x["Ordinal"] == ordinal))
+                        detail.Tables[name].ImportRow(row);
+                    foreach (var name in new[] { "Nodes", "Attributes" })
+                    foreach (var row in model.Tables[name].AsEnumerable().Where(x => (int)x["Ordinal"] == ordinal))
+                        detail
+                            .Tables[name == "Nodes" ? "DiagnosticNodes" : "NodeAttributes"]
+                            .Rows.Add(
+                                new object[] { id }
+                                    .Concat(row.ItemArray)
+                                    .ToArray()
+                            );
+                }
+                else
+                    foreach (
+                        var row in model
+                            .Tables["Records"]
+                            .AsEnumerable()
+                            .Where(x => Math.Abs((int)x["Ordinal"] - ordinal) <= radius)
+                    )
+                        detail.Tables["Records"].ImportRow(row);
+                var diagnosticCounts = DiagnosticCounts(model, () => { });
+                foreach (
+                    var factRow in model
+                        .Tables["Records"]
+                        .AsEnumerable()
+                        .Where(x =>
+                            operation == "GetServerLogRecord"
+                                ? (int)x["Ordinal"] == ordinal
+                                : Math.Abs((int)x["Ordinal"] - ordinal) <= radius
+                        )
+                )
+                {
+                    var counts = diagnosticCounts[(int)factRow["Ordinal"]];
+                    detail
+                        .Tables["RecordFacts"]
+                        .Rows.Add(id, factRow["Ordinal"], counts.Item1, counts.Item2, counts.Item3);
+                }
+                if (operation == "GetServerLogRecord")
+                {
+                    var element = XElement.Parse(
+                        (string)detail.Tables["Detail"].Rows[0]["Xml"],
+                        LoadOptions.PreserveWhitespace
+                    );
+                    var elements = element.DescendantsAndSelf().Where(x => x.Name.LocalName == "Exception").ToArray();
+                    var exceptionRows = detail.Tables["Exceptions"].AsEnumerable().ToArray();
+                    if (elements.Length != exceptionRows.Length)
+                        throw Failure("INTEGRITY_FAILURE", "Exception representation cardinality differs.");
+                    for (int i = 0; i < elements.Length; i++)
+                        detail
+                            .Tables["ExceptionTexts"]
+                            .Rows.Add(
+                                ordinal,
+                                exceptionRows[i]["ExceptionId"],
+                                elements[i].ToString(SaveOptions.DisableFormatting)
+                            );
+                }
+                bool rangeSkips = skippedInRange.Count > 0,
+                    parsedComplete = (bool)Single(model, "Schema")["Complete"] && !rangeSkips;
+                detail
+                    .Tables["Coverage"]
+                    .Rows.Add(
+                        id,
+                        "Detail",
+                        parsedComplete ? "Complete" : "Partial",
+                        hash,
+                        byteLength,
+                        Single(model, "ParseCoverage")["Records"],
+                        detail.Tables[operation == "GetServerLogRecord" ? "Detail" : "Records"].Rows.Count,
+                        parsedComplete,
+                        parsedComplete ? (object)DBNull.Value
+                            : rangeSkips ? SkippedRecordsReason(skippedInRange.Count, skippedInRange)
+                            : Text(Single(model, "ParseCoverage"), "Reason"),
+                        rangeSkips ? (object)"LIMIT_REACHED" : DBNull.Value,
+                        snapshotHit
+                                ? "Opened snapshot reused without rereading the source. Refresh for current contents."
+                            : changedRecordSource
+                                ? "Current file acquisition; exact selected ordinal and record SHA-256 verified against the original search. Original search content SHA-256: "
+                                    + expected
+                            : "Pinned source and ordinal. Coverage describes the requested record range, not a complete-file search."
+                    );
+                foreach (DataRow row in aggregate.Tables["Coverage"].Rows)
+                    detail.Tables["Coverage"].ImportRow(row);
+                foreach (DataRow row in aggregate.Tables["Cache"].Rows)
+                    detail.Tables["Cache"].ImportRow(row);
+                AddRecordIdentity(detail);
+                ResponseBound(detail);
+                return WithErrors(detail);
+            }
+            var results = model;
+            int matches = (int)results.Tables["Summary"].Rows[0]["Matched"];
+            matchedTotal += matches;
+            remainingSkip = Math.Max(0, remainingSkip - matches);
+            foreach (DataTable table in results.Tables)
+            {
+                if (new[] { "Page", "Schema", "File", "Cache" }.Contains(table.TableName))
+                    continue;
+                foreach (DataRow row in table.Rows)
+                    if (table.TableName != "Records" || aggregate.Tables["Records"].Rows.Count < maxRows)
+                        aggregate.Tables[table.TableName].ImportRow(row);
+            }
+            foreach (DataRow row in aggregate.Tables["Coverage"].Rows)
+                if (!(bool)row["Complete"])
+                    complete = false;
+            foreach (DataRow row in aggregate.Tables["Coverage"].Rows)
+                if (Text(row, "SourceId") == id && Text(row, "Stage") == "Query")
+                {
+                    row["Bytes"] = byteLength;
+                    if (snapshotHit)
+                        row["Message"] = (bool)row["Complete"]
+                            ? "Entire opened snapshot searched. Source was not reread; Refresh for current contents."
+                            : Text(row, "Message") + " Source was not reread; Refresh for current contents.";
+                }
+        }
+        catch (Exception error) when (operation == "InvestigateServerLogs" && LockWait(error))
+        {
+            SkipBusy(id, expected, error);
+        }
+        finally
+        {
+            releaseSource();
+        }
+    }
+    CombineServerResults(aggregate, query, maxRows, matchedTotal, complete);
+    AddRecordIdentity(aggregate);
+    aggregate.Tables.Add(diagnostics);
+    ResponseBound(aggregate);
+    return aggregate;
+}
+// Combines the per-file rows in aggregate into one result: fails when no file produced
+// evidence, then merges summaries, groups and error types across files, adds the Page
+// row and keeps only the record facts of the records on this page.
+void CombineServerResults(DataSet aggregate, DataSet query, int maxRows, int matchedTotal, bool complete)
+{
+    if (aggregate.Tables["FileFacts"].Rows.Count == 0)
+    {
+        // When every file failed for the same reason, report that reason (for example
+        // BUSY or LIMIT_REACHED) instead of a generic SOURCE_FAILURE.
+        var failed = aggregate
+            .Tables["Coverage"]
+            .AsEnumerable()
+            .Where(r => !(bool)r["Complete"] && Convert.ToString(r["FailureCode"]).Length > 0)
+            .ToArray();
+        var codes = failed.Select(r => Convert.ToString(r["FailureCode"])).Distinct().ToArray();
+        string reason = codes.Length == 1 ? Convert.ToString(failed[0]["LimitReason"]) : "";
+        var failure =
+            codes.Length == 1
+                ? Failure(
+                    codes[0],
+                    "No selected file produced usable evidence: "
+                        + (reason.Length > 0 ? reason : Convert.ToString(failed[0]["Message"]))
+                )
+                : Failure("SOURCE_FAILURE", "No selected file produced usable evidence.");
+        failure.Data["LogLib.Errors"] = aggregate.Tables["ErrorData"].Copy();
+        throw failure;
+    }
+    var summaries = aggregate.Tables["Summary"].AsEnumerable().ToArray();
+    var summary = NewTable("Summary");
+    summary.Rows.Add(
+        summaries.Sum(x => (int)x["Matched"]),
+        summaries.Sum(x => (int)x["Timed"]),
+        SumKnown(summaries, "TotalMs"),
+        MaxKnown(summaries, "MaxMs"),
+        "Matched scanned evidence across selected files; independently acquired"
+    );
+    aggregate.Tables.Remove("Summary");
+    aggregate.Tables.Add(summary);
+    foreach (var name in new[] { "Groups", "Hotspots", "ActivityStats" })
+    {
+        var old = aggregate.Tables[name];
+        var combined = NewTable(name);
+        foreach (
+            var group in old.AsEnumerable()
+                .GroupBy(x =>
+                    name == "Groups"
+                        ? Tuple.Create(Text(x, "Dimension"), Text(x, "Value"))
+                        : Tuple.Create("", Text(x, "Action"))
+                )
+        )
+        {
+            int count = group.Sum(x => (int)x[name == "Hotspots" ? "Occurrences" : "Count"]),
+                timed = group.Sum(x => (int)x["Timed"]);
+            if (name == "Groups")
+                combined.Rows.Add(
+                    group.Key.Item1,
+                    group.Key.Item2,
+                    count,
+                    timed,
+                    SumKnown(group, "TotalMs"),
+                    MaxKnown(group, "MaxMs")
+                );
+            else
+                combined.Rows.Add(group.Key.Item2, count, timed, SumKnown(group, "TotalMs"), MaxKnown(group, "MaxMs"));
+        }
+        aggregate.Tables.Remove(old);
+        aggregate.Tables.Add(combined);
+    }
+    var errorTypes = NewTable("ErrorTypes");
+    foreach (
+        var group in aggregate
+            .Tables["ErrorTypes"]
+            .AsEnumerable()
+            .GroupBy(x => Tuple.Create(Text(x, "Type"), Text(x, "Message")))
+    )
+    {
+        var first = group.Where(x => !x.IsNull("FirstUtc")).Select(x => (DateTime)x["FirstUtc"]).ToArray();
+        var last = group.Where(x => !x.IsNull("LastUtc")).Select(x => (DateTime)x["LastUtc"]).ToArray();
+        errorTypes.Rows.Add(
+            group.Key.Item1,
+            group.Key.Item2,
+            group.Sum(x => (int)x["Occurrences"]),
+            group.Sum(x => (int)x["Files"]),
+            first.Length == 0 ? (object)DBNull.Value : first.Min(),
+            last.Length == 0 ? (object)DBNull.Value : last.Max()
+        );
+    }
+    aggregate.Tables.Remove("ErrorTypes");
+    aggregate.Tables.Add(errorTypes);
+    aggregate
+        .Tables["Page"]
+        .Rows.Add(
+            DBNull.Value,
+            maxRows,
+            matchedTotal
+                > (long)InputInt(query.Tables["Query"].Rows[0], "Skip") + aggregate.Tables["Records"].Rows.Count,
+            DBNull.Value,
+            "Selection order then source ordinal",
+            false,
+            complete
+        );
+    var retainedRecordKeys = new HashSet<Tuple<string, int>>(
+        aggregate.Tables["Records"].AsEnumerable().Select(x => Tuple.Create(Text(x, "SourceId"), (int)x["Ordinal"]))
+    );
+    var retainedFacts = NewTable("RecordFacts");
+    foreach (DataRow row in aggregate.Tables["RecordFacts"].Rows)
+        if (retainedRecordKeys.Contains(Tuple.Create(Text(row, "SourceId"), (int)row["Ordinal"])))
+            retainedFacts.ImportRow(row);
+    aggregate.Tables.Remove("RecordFacts");
+    aggregate.Tables.Add(retainedFacts);
+}
+// Sum and maximum of a nullable decimal column; DBNull when no row has a value.
+object SumKnown(IEnumerable<DataRow> rows, string column)
+{
+    var known = rows.Where(x => !x.IsNull(column)).Select(x => (decimal)x[column]).ToArray();
+    return known.Length == 0 ? (object)DBNull.Value : known.Sum();
+}
+object MaxKnown(IEnumerable<DataRow> rows, string column)
+{
+    var known = rows.Where(x => !x.IsNull(column)).Select(x => (decimal)x[column]).ToArray();
+    return known.Length == 0 ? (object)DBNull.Value : known.Max();
+}
+
+DataSet StreamRange(TextReader reader, DataSet options, int first, int last)
+{
+    return RangeBatches(consume => ParseFileBatched(reader, options, consume), first, last);
+}
+
+DataSet RangeBatches(Func<Func<DataSet, bool>, DataSet> traverse, int first, int last)
+{
+    DataSet retained = null;
+    var scan = traverse(batch =>
+    {
+        if (retained == null)
+            retained = batch.Clone();
+        foreach (DataTable table in batch.Tables)
+        {
+            if (!table.Columns.Contains("Ordinal"))
+                continue;
+            foreach (DataRow row in table.Rows)
+                if ((int)row["Ordinal"] >= first && (int)row["Ordinal"] <= last)
+                    retained.Tables[table.TableName].ImportRow(row);
+        }
+        // Hash verification still covers the complete acquired bytes. Detail only
+        // needs the selected range; it makes no claim about records after it.
+        return (int)batch.Tables["Records"].Rows[batch.Tables["Records"].Rows.Count - 1]["Ordinal"] < last;
+    });
+    if (retained == null)
+        retained = ExpansionModel();
+    foreach (var name in new[] { "Schema", "File", "ParseCoverage" })
+    foreach (DataRow row in scan.Tables[name].Rows)
+        retained.Tables[name].ImportRow(row);
+    retained.Tables["File"].Rows[0]["AccountedBytes"] = RetainedWeight(retained);
+    return retained;
+}
+
+DataSet QueryBatches(Func<Func<DataSet, bool>, DataSet> traverse, DataSet query)
+{
+    var q = ValidateQuery(query);
+    int skip = InputInt(q, "Skip"),
+        max = InputInt(q, "MaxRows"),
+        remainingSkip = skip;
+    var result = NewSet(
+        "Records",
+        "Coverage",
+        "Summary",
+        "Groups",
+        "ErrorTypes",
+        "Hotspots",
+        "FileFacts",
+        "ActivityStats",
+        "LogComparison",
+        "Page",
+        "RecordFacts",
+        "FileCoverageFacts"
+    );
+    var keys = new Dictionary<string, string[]>
+    {
+        { "Summary", new string[0] },
+        { "Groups", new[] { "Dimension", "Value" } },
+        { "ErrorTypes", new[] { "Type", "Message" } },
+        { "Hotspots", new[] { "Action" } },
+        { "ActivityStats", new[] { "Action" } },
+        { "FileFacts", new[] { "SourceId" } },
+        { "LogComparison", new[] { "SourceId" } },
+        { "FileCoverageFacts", new[] { "SourceId" } }
+    };
+    var indexes = keys.ToDictionary(x => x.Key, x => new Dictionary<Tuple<string, string>, DataRow>());
+    void Merge(DataSet part)
+    {
+        int room = max - result.Tables["Records"].Rows.Count;
+        var pageRows = part.Tables["Records"].AsEnumerable().Take(room).ToArray();
+        var pageOrdinals = new HashSet<int>(pageRows.Select(x => (int)x["Ordinal"]));
+        foreach (var row in pageRows)
+            result.Tables["Records"].ImportRow(row);
+        foreach (DataRow row in part.Tables["RecordFacts"].Rows)
+            if (pageOrdinals.Contains((int)row["Ordinal"]))
+                result.Tables["RecordFacts"].ImportRow(row);
+        foreach (var entry in keys)
+        foreach (DataRow row in part.Tables[entry.Key].Rows)
+        {
+            var key = Tuple.Create(
+                entry.Value.Length > 0 ? Text(row, entry.Value[0]) : "",
+                entry.Value.Length > 1 ? Text(row, entry.Value[1]) : ""
+            );
+            DataRow old;
+            if (!indexes[entry.Key].TryGetValue(key, out old))
+            {
+                result.Tables[entry.Key].ImportRow(row);
+                indexes[entry.Key].Add(key, result.Tables[entry.Key].Rows[result.Tables[entry.Key].Rows.Count - 1]);
+                continue;
+            }
+            foreach (DataColumn column in row.Table.Columns)
+            {
+                string name = column.ColumnName;
+                if (entry.Value.Contains(name) || row.IsNull(name) || name == "Files")
+                    continue;
+                if (old.IsNull(name))
+                {
+                    old[name] = row[name];
+                    continue;
+                }
+                if (column.DataType == typeof(int))
+                    old[name] = checked((int)old[name] + (int)row[name]);
+                else if (column.DataType == typeof(decimal))
+                    old[name] =
+                        name == "MaxMs"
+                            ? Math.Max((decimal)old[name], (decimal)row[name])
+                            : (decimal)old[name] + (decimal)row[name];
+                else if (column.DataType == typeof(DateTime))
+                    old[name] =
+                        name == "FirstUtc"
+                            ? ((DateTime)old[name] < (DateTime)row[name] ? old[name] : row[name])
+                            : ((DateTime)old[name] > (DateTime)row[name] ? old[name] : row[name]);
+            }
+        }
+    }
+    var perQuery = query.Copy();
+    var scan = traverse(batch =>
+    {
+        perQuery.Tables["Query"].Rows[0]["Skip"] = remainingSkip;
+        perQuery.Tables["Query"].Rows[0]["MaxRows"] = Math.Max(1, max - result.Tables["Records"].Rows.Count);
+        var part = QueryParsed(batch, perQuery);
+        remainingSkip = Math.Max(0, remainingSkip - (int)part.Tables["Summary"].Rows[0]["Matched"]);
+        Merge(part);
+        return true;
+    });
+    // Empty logs are still successful complete scans with zero matches.
+    if (result.Tables["Summary"].Rows.Count == 0)
+        Merge(QueryParsed(scan, perQuery));
+    var coverage = Single(scan, "ParseCoverage");
+    var file = Single(scan, "File");
+    bool skippedRecords = SkippedRecords(coverage),
+        complete = (bool)coverage["Complete"] && !skippedRecords;
+    int matched = (int)result.Tables["Summary"].Rows[0]["Matched"];
+    result
+        .Tables["Coverage"]
+        .Rows.Add(
+            Text(file, "SourceId"),
+            "Query",
+            complete ? "Complete" : "Partial",
+            file["ContentSha256"],
+            0L,
+            coverage["Records"],
+            matched,
+            complete,
+            complete ? (object)DBNull.Value : coverage["Reason"],
+            skippedRecords ? (object)"LIMIT_REACHED" : DBNull.Value,
+            complete ? "Entire file searched in reusable batches."
+                : skippedRecords
+                    ? "Entire file read; the skipped records were not searched. Download the original file to read them."
+                : "Scan stopped; see the reported reason. Unscanned records are unknown."
+        );
+    result
+        .Tables["Page"]
+        .Rows.Add(
+            DBNull.Value,
+            max,
+            matched > (long)skip + result.Tables["Records"].Rows.Count,
+            DBNull.Value,
+            "Selection then source ordinal",
+            true,
+            complete
+        );
+    ResponseBound(result);
+    result.Tables.Add(scan.Tables["Schema"].Copy());
+    result.Tables.Add(scan.Tables["File"].Copy());
+    result.Tables["File"].Rows[0]["AccountedBytes"] = RetainedWeight(result);
+    return result;
+}

@@ -1,0 +1,156 @@
+bool Authorized()
+{
+    if (String.IsNullOrEmpty(Session.CompanyID) || String.IsNullOrEmpty(Session.UserID))
+        return false;
+    var user = Db.UserFile.FirstOrDefault(x => x.DcdUserID == Session.UserID);
+    return user != null
+        && (user.SecurityMgr || (user.GroupList ?? "").Split('~').Contains("LogView", StringComparer.Ordinal));
+}
+bool Administrator()
+{
+    if (String.IsNullOrEmpty(Session.CompanyID) || String.IsNullOrEmpty(Session.UserID))
+        return false;
+    var user = Db.UserFile.FirstOrDefault(x => x.DcdUserID == Session.UserID);
+    return user != null && user.SecurityMgr;
+}
+// Ferry's structured error tables travel into oErrorData beside LogLib's own ErrorData,
+// named Provider__<table>.
+void AddProviderErrors(DataSet target, object errors)
+{
+    var provider = errors as DataSet;
+    if (provider == null)
+        return;
+    foreach (DataTable table in provider.Tables)
+    {
+        string name = "Provider__" + table.TableName;
+        if (target.Tables.Contains(name))
+            continue;
+        var copy = table.Copy();
+        copy.TableName = name;
+        target.Tables.Add(copy);
+    }
+}
+// Settled storage outcomes (for example a verified save whose transfer could not be
+// closed) go straight to oErrorData, on success and on failure alike.
+void KeepPending(DataTable pending)
+{
+    if (pending == null || pending.Rows.Count == 0)
+        return;
+    if (!oErrorData.Tables.Contains("ErrorData"))
+        oErrorData.Tables.Add(NewTable("ErrorData"));
+    foreach (DataRow row in pending.Rows)
+        oErrorData.Tables["ErrorData"].ImportRow(row);
+}
+// Ferry's structured error rows from every failed Dispatch in this request (acquisition,
+// storage, touches). The envelope adds them to oErrorData as Provider__<table>.
+var ferryProviderErrors = new DataSet("ProviderErrors");
+void KeepProviderErrors(DataSet errors)
+{
+    if (errors == null || errors.Tables.Count == 0)
+        return;
+    try
+    {
+        ferryProviderErrors.Merge(errors, false, MissingSchemaAction.Add);
+    }
+    catch (Exception)
+    {
+        // Diagnostic tables are extra detail; failing to merge one must never fail the request.
+    }
+}
+// Ferry.Dispatch's named outputs as the response tuple ReadFerry and FerryStorage take.
+(
+    DataSet Data,
+    string Bytes,
+    bool Success,
+    string Code,
+    string Message,
+    bool Retryable,
+    bool Uncertain,
+    string Cursor
+) InvokeFerry(string operation, DataSet request)
+{
+    var response = this.EfxLib.Ferry.Dispatch(operation, request, "");
+    if (!response.oSuccess)
+        KeepProviderErrors(response.oErrorData);
+    return (
+        response.oData,
+        response.oBase64,
+        response.oSuccess,
+        response.oErrorCode,
+        response.oErrorMessage,
+        response.oRetryable,
+        response.oUncertain,
+        response.oNextCursor
+    );
+}
+void AddScope(DataSet result, string source, string notes)
+{
+    if (!result.Tables.Contains("Scope"))
+        result.Tables.Add(NewTable("Scope"));
+    result
+        .Tables["Scope"]
+        .Rows.Add(
+            source,
+            Session.CompanyID,
+            Session.UserID,
+            "Live read or verified pinned content",
+            "loglib.record.v1",
+            notes,
+            DateTime.UtcNow
+        );
+}
+void AddPage(DataSet result, int page, int count, bool more, string ordering)
+{
+    if (!result.Tables.Contains("Page"))
+        result.Tables.Add(NewTable("Page"));
+    bool complete =
+        !result.Tables.Contains("Coverage") || result.Tables["Coverage"].AsEnumerable().All(x => (bool)x["Complete"]);
+    result.Tables["Page"].Rows.Add(page, count, more, DBNull.Value, ordering, false, complete);
+}
+DataSet ProjectNativeScoped(Newtonsoft.Json.Linq.JToken data, string sourceTable, string targetTable, int maxRows)
+{
+    var result = ProjectNative(data, sourceTable, targetTable, maxRows);
+    var keys = new Dictionary<string, string[]>
+    {
+        { "Audit", new[] { "ActivitySeq", "Company" } },
+        { "Tasks", new[] { "SysTaskNum", "Company" } },
+        { "TaskMessages", new[] { "SysTaskNum", "EntryNum" } },
+        { "Email", new[] { "LogNum", "Company" } },
+        { "Calls", new[] { "Company", "RelatedToFile", "Key1", "Key2", "Key3", "CallSeqNum" } },
+        { "Tracking", new[] { "Company", "ActivityType", "ActivityID" } },
+        { "Alerts", new[] { "Company", "Alertnum" } },
+        { "AlertErrors", new[] { "Company", "Alertnum", "ErrLogNum" } },
+        { "ChgLog", new[] { "Company", "SysRowID" } },
+        { "Activity", new[] { "Company", "ActivitySeq", "ActivityType", "ActivityID" } },
+        { "RecordedDetails", new[] { "Company", "ActivitySeq", "ActivityType", "ActivityID" } },
+        { "ReportRendering", new[] { "ActivitySeq" } }
+    };
+    foreach (DataRow row in result.Tables[targetTable].Rows)
+    {
+        if (keys.ContainsKey(targetTable))
+            foreach (var key in keys[targetTable])
+                if (row.IsNull(key))
+                    throw Failure("DEPENDENCY_UNAVAILABLE", "Native identity projection is missing " + key + ".");
+        if (
+            row.Table.Columns.Contains("Company")
+            && (row.IsNull("Company") || Text(row, "Company") != Session.CompanyID)
+        )
+            throw Failure("ACCESS_DENIED", "Native result is outside current company.");
+    }
+    return result;
+}
+void RequireTask(int task)
+{
+    Range(task, 1, Int32.MaxValue);
+    bool found = false;
+    CallService<Ice.Contracts.SysTaskSvcContract>(svc =>
+    {
+        var parent = svc.GetByID(task);
+        // Use native parent authorization. Company is verified from the parent when available.
+        var data = Newtonsoft.Json.Linq.JToken.FromObject(parent);
+        var row = (data["SysTask"] as Newtonsoft.Json.Linq.JArray)?.FirstOrDefault();
+        found = row != null && (long?)row["SysTaskNum"] == task && (string)row["Company"] == Session.CompanyID;
+    });
+    if (!found)
+        throw Failure("ACCESS_DENIED", "Task parent is unavailable in the current native scope.");
+}

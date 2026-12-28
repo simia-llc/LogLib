@@ -1,0 +1,307 @@
+// Registry rows: principal, accounted bytes, last access tick, created, last access UTC,
+// generation and identity. The identity lets one snapshot's entries be removed.
+Tuple<
+    object,
+    Dictionary<string, Tuple<string, long, long, DateTime, DateTime, string>>,
+    Dictionary<string, Tuple<object, int>>
+> CacheRegistry()
+{
+    var fresh = Tuple.Create(
+        new object(),
+        new Dictionary<string, Tuple<string, long, long, DateTime, DateTime, string>>(),
+        new Dictionary<string, Tuple<object, int>>()
+    );
+    return (Tuple<
+        object,
+        Dictionary<string, Tuple<string, long, long, DateTime, DateTime, string>>,
+        Dictionary<string, Tuple<object, int>>
+    >)(
+        MemoryCache.Default.AddOrGetExisting(
+            "LogLib.registry.v3",
+            fresh,
+            new CacheItemPolicy
+            {
+                AbsoluteExpiration = ObjectCache.InfiniteAbsoluteExpiration,
+                Priority = CacheItemPriority.NotRemovable
+            }
+        ) ?? fresh
+    );
+}
+// Monotonic milliseconds from the high-resolution timer, the clock every cache age is read from.
+// Unlike DateTime.UtcNow it does not move when the system time is changed.
+long NowMilliseconds()
+{
+    return (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+}
+// Removes a principal's memory entries for one identity, or every identity with that prefix.
+void ForgetCached(string principal, string generation, string identity, bool prefix)
+{
+    var registry = CacheRegistry();
+    string named = generation + "\n" + identity;
+    lock (registry.Item1)
+        foreach (
+            var item in registry
+                .Item2.Where(x =>
+                    x.Value.Item1 == principal
+                    && (prefix ? x.Value.Item6.StartsWith(named, StringComparison.Ordinal) : x.Value.Item6 == named)
+                )
+                .ToArray()
+        )
+        {
+            MemoryCache.Default.Remove(item.Key);
+            registry.Item2.Remove(item.Key);
+        }
+    MemoryCache.Default.Remove("LogLib.entry.v1:" + HashText(principal + "\n" + named));
+}
+DataSet Cached(
+    string principal,
+    string generation,
+    string identity,
+    bool refresh,
+    bool currentReadVerified,
+    Func<DataSet> fill,
+    Func<bool> authorize,
+    Func<long> milliseconds,
+    Func<DateTime> utc
+)
+{
+    return CacheAccess(
+        principal,
+        generation,
+        identity,
+        refresh,
+        currentReadVerified,
+        fill,
+        authorize,
+        milliseconds,
+        utc,
+        false
+    );
+}
+DataSet CachedSnapshot(
+    string principal,
+    string generation,
+    string identity,
+    Func<bool> authorize,
+    Func<long> milliseconds,
+    Func<DateTime> utc
+)
+{
+    return CacheAccess(principal, generation, identity, false, false, null, authorize, milliseconds, utc, true);
+}
+DataSet CacheAccess(
+    string principal,
+    string generation,
+    string identity,
+    bool refresh,
+    bool currentReadVerified,
+    Func<DataSet> fill,
+    Func<bool> authorize,
+    Func<long> milliseconds,
+    Func<DateTime> utc,
+    bool lookupOnly
+)
+{
+    // A previously verified snapshot may be queried without contacting its source.
+    // Only a real verified read can fill the cache; a lookup miss returns null.
+    if ((!currentReadVerified && !lookupOnly) || !authorize())
+        throw Failure(
+            "ACCESS_DENIED",
+            "Evidence access requires the current application role; cache fills require a verified source read."
+        );
+    // Registry holds only data/locks, and accounts for every owned generation.
+    var host = MemoryCache.Default;
+    var registry = CacheRegistry();
+    string key = "LogLib.entry.v1:" + HashText(principal + "\n" + generation + "\n" + identity),
+        named = generation + "\n" + identity;
+    object gate;
+    DateTime created = utc();
+    DataSet OwnCopy(DataSet model)
+    {
+        var copy = model.Copy();
+        // DataSet.Copy does not promise deep ownership of array-valued cells.
+        if (copy.Tables.Contains("ExpandedBatches"))
+            foreach (DataRow row in copy.Tables["ExpandedBatches"].Rows)
+                row["Data"] = ((byte[])row["Data"]).Clone();
+        return copy;
+    }
+    DataSet Expose(DataSet model, bool hit, bool admitted, string reason, DateTime acquired, DateTime? last)
+    {
+        var copy = OwnCopy(model);
+        var table = NewTable("Cache");
+        copy.Tables.Add(table);
+        table.Rows.Add(
+            Text(Single(model, "File"), "SourceId"),
+            hit,
+            admitted,
+            acquired,
+            last.HasValue ? (object)last.Value : DBNull.Value,
+            last.HasValue ? (object)last.Value.AddSeconds(Limit("CacheSeconds")) : DBNull.Value,
+            currentReadVerified
+                ? "Current source read verified"
+                : "Cached snapshot; source not reread. Refresh for current contents.",
+            Convert.ToInt64(Single(model, "File")["AccountedBytes"]),
+            reason
+        );
+        return copy;
+    }
+    void Remove(string victim)
+    {
+        host.Remove(victim);
+        registry.Item2.Remove(victim);
+    }
+    Tuple<DataSet, DateTime, DateTime> Hit()
+    {
+        Tuple<string, long, long, DateTime, DateTime, string> meta;
+        if (!registry.Item2.TryGetValue(key, out meta))
+            return null;
+        var payload = host.Get(key) as DataSet;
+        long tick = milliseconds();
+        if (payload == null || tick - meta.Item3 >= Limit("CacheSeconds") * 1000 || tick < meta.Item3)
+        {
+            Remove(key);
+            return null;
+        }
+        DateTime accessed = utc();
+        registry.Item2[key] = Tuple.Create(meta.Item1, meta.Item2, tick, meta.Item4, accessed, meta.Item6);
+        // Retain a safe reference while the global mapping can be evicted.
+        return Tuple.Create(payload, meta.Item4, accessed);
+    }
+    Tuple<DataSet, DateTime, DateTime> ready = null;
+    lock (registry.Item1)
+    {
+        // Check every registered entry; the worker entry budget already bounds this scan.
+        // The clock is read under the registry lock, so an entry touched by another
+        // request just before is never mistaken for a clock regression.
+        long now = milliseconds();
+        foreach (var item in registry.Item2.ToArray())
+            if (
+                host.Get(item.Key) == null
+                || now - item.Value.Item3 >= Limit("CacheSeconds") * 1000
+                || now < item.Value.Item3
+            )
+                Remove(item.Key);
+        if (!refresh)
+        {
+            ready = Hit();
+        }
+        if (ready == null && lookupOnly)
+            return null;
+        if (ready == null)
+        {
+            Tuple<object, int> waiting;
+            if (registry.Item3.TryGetValue(key, out waiting))
+                registry.Item3[key] = Tuple.Create(waiting.Item1, waiting.Item2 + 1);
+            else
+            {
+                waiting = Tuple.Create(new object(), 1);
+                registry.Item3.Add(key, waiting);
+            }
+            gate = waiting.Item1;
+        }
+        else
+            gate = null;
+    }
+    if (ready != null)
+        return Expose(
+            ready.Item1,
+            true,
+            true,
+            lookupOnly ? "Opened snapshot reused; no source I/O" : "Parsed hit after current source read",
+            ready.Item2,
+            ready.Item3
+        );
+    bool entered = false;
+    try
+    {
+        // The verified immutable identity shares one fill, including slow storage.
+        // A waiter queues at most WaitMilliseconds behind the request filling it,
+        // then reports BUSY instead of holding its request indefinitely.
+        if (!Monitor.TryEnter(gate, (int)Limit("WaitMilliseconds")))
+        {
+            var busy = Failure("BUSY", "Another request is reading this source. Try again shortly.");
+            busy.Data["LogLib.LockWait"] = true;
+            throw busy;
+        }
+        entered = true;
+        lock (registry.Item1)
+        {
+            if (!refresh)
+                ready = Hit();
+        }
+        if (ready != null)
+            return Expose(
+                ready.Item1,
+                true,
+                true,
+                "Parsed hit; authorization read still incurred",
+                ready.Item2,
+                ready.Item3
+            );
+        var parsed = fill();
+        if (!authorize())
+            throw Failure("ACCESS_DENIED", "Authority changed during acquisition.");
+        long weight = Convert.ToInt64(Single(parsed, "File")["AccountedBytes"]);
+        bool complete = (bool)Single(parsed, "Schema")["Complete"];
+        bool admitted = false;
+        string reason = !complete ? "Incomplete parse is never cached" : "Entry exceeds admission budget";
+        DateTime accessed = utc();
+        if (complete && weight <= Limit("CacheEntryBytes"))
+        {
+            // Own the internal copy. Caller/fill code cannot mutate a live cache payload.
+            var retained = OwnCopy(parsed);
+            lock (registry.Item1)
+            {
+                Remove(key);
+                while (
+                    registry.Item2.Count >= Limit("CacheWorkerEntries")
+                    || registry.Item2.Values.Sum(x => x.Item2) + weight > Limit("CacheWorkerBytes")
+                    || registry.Item2.Values.Count(x => x.Item1 == principal) >= Limit("CachePrincipalEntries")
+                    || registry.Item2.Values.Where(x => x.Item1 == principal).Sum(x => x.Item2) + weight
+                        > Limit("CachePrincipalBytes")
+                )
+                {
+                    var victims = registry
+                        .Item2.Where(x => x.Value.Item1 == principal)
+                        .OrderBy(x => x.Value.Item3)
+                        .ToArray();
+                    if (victims.Length == 0)
+                        victims = registry.Item2.OrderBy(x => x.Value.Item3).ToArray();
+                    if (victims.Length == 0)
+                        break;
+                    Remove(victims[0].Key);
+                }
+                host.Set(
+                    key,
+                    retained,
+                    new CacheItemPolicy
+                    {
+                        SlidingExpiration = TimeSpan.FromSeconds(Limit("CacheSeconds")),
+                        Priority =
+                            retained.ExtendedProperties["Durable"] is bool
+                            && (bool)retained.ExtendedProperties["Durable"]
+                                ? CacheItemPriority.Default
+                                : CacheItemPriority.NotRemovable
+                    }
+                );
+                registry.Item2[key] = Tuple.Create(principal, weight, milliseconds(), created, accessed, named);
+                admitted = true;
+                reason = "Complete parsed model; bounded memory container";
+            }
+        }
+        return Expose(parsed, false, admitted, reason, created, admitted ? (DateTime?)accessed : null);
+    }
+    finally
+    {
+        if (entered)
+            Monitor.Exit(gate);
+        lock (registry.Item1)
+        {
+            var waiting = registry.Item3[key];
+            if (waiting.Item2 == 1)
+                registry.Item3.Remove(key);
+            else
+                registry.Item3[key] = Tuple.Create(waiting.Item1, waiting.Item2 - 1);
+        }
+    }
+}

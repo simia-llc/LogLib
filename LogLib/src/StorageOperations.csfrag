@@ -1,0 +1,342 @@
+DataRow SavedSelection(DataSet selection, Func<bool> authorize)
+{
+    if (!authorize())
+        throw Failure("ACCESS_DENIED", "Evidence access requires the current application role.");
+    Validate(
+        selection,
+        new Dictionary<string, string> { { "Sources", "Sources" } },
+        new Dictionary<string, int> { { "Sources", 1 } }
+    );
+    var row = Single(selection, "Sources");
+    string plugin = Text(row, "Plugin"),
+        folder = Text(row, "Folder"),
+        path = Text(row, "Path");
+    Location(plugin, folder, path, true);
+    if (Text(row, "SourceId") != SourceId(plugin, folder, path) || !ValidHash(Text(row, "ExpectedContentSha256")))
+        throw Failure("INVALID_REQUEST", "Choose an accepted source snapshot.");
+    return row;
+}
+bool InventoryIncomplete(DataSet inventory)
+{
+    return inventory.ExtendedProperties["Incomplete"] is bool && (bool)inventory.ExtendedProperties["Incomplete"];
+}
+// Forget every in-memory copy of one snapshot: its complete expansion, its record-detail
+// entries and their registry rows.
+void ForgetSnapshotMemory(string principal, string id, string hash)
+{
+    ForgetCached(principal, StorageFormat(), id + ":" + hash + ":expanded-tables-v1", false);
+    ForgetCached(principal, "record-detail-v1", id + ":" + hash + ":", true);
+}
+DataSet ManageLogCache(
+    DataSet selection,
+    bool remove,
+    string principal,
+    Func<bool> authorize,
+    Func<string, DataSet> read,
+    Action<string, byte[], string> write,
+    Func<string, string, DataSet> maintain
+)
+{
+    var selected = SavedSelection(selection, authorize);
+    string id = Text(selected, "SourceId"),
+        hash = Text(selected, "ExpectedContentSha256").ToLowerInvariant(),
+        root = StorageRoot(principal, id, hash);
+    var release = StorageLease(principal, id, remove);
+    if (release == null)
+        throw Failure("BUSY", "This source cache is in use. Retry deletion after its active readers finish.");
+    try
+    {
+        var inventory = maintain("inventory", root.TrimEnd('/'));
+        var files = inventory.Tables.Contains("Files")
+            ? inventory.Tables["Files"].AsEnumerable().ToArray()
+            : new DataRow[0];
+        if (files.Any(f => !Text(f, "Location__Path").StartsWith(root, StringComparison.Ordinal)))
+            throw Failure("INTEGRITY_FAILURE", "Cache inventory escaped its owned snapshot.");
+        long bytes = files.Sum(f =>
+            f.Table.Columns.Contains("ByteLength") && !f.IsNull("ByteLength") ? Convert.ToInt64(f["ByteLength"]) : 0L
+        );
+        DateTime lastUse = DateTime.MinValue;
+        foreach (var f in files.Where(f => Text(f, "Location__Path") == root + "source.bin"))
+            DateTime.TryParse(
+                Text(f, "Provider__MetadataUpdatedAt").Length > 0
+                    ? Text(f, "Provider__MetadataUpdatedAt")
+                    : Text(f, "Provider__PublishedAt"),
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out lastUse
+            );
+        bool incomplete = InventoryIncomplete(inventory),
+            deleted = false;
+        // An incomplete Ferry listing never proves that nothing is saved.
+        // "ten minutes" in the status below must change with Limit("CacheSeconds").
+        string status =
+            incomplete
+                ? "The saved-copy list is incomplete: "
+                    + Convert.ToString(inventory.ExtendedProperties["IncompleteReason"])
+                    + " Counts cover only the files Ferry listed."
+            : files.Length == 0 ? "No saved cache files."
+            : "Saved cache expires after ten minutes without use; cleanup is lazy.";
+        if (remove && (files.Length > 0 || incomplete))
+        {
+            string outcome = RetireSavedSnapshot(principal, id, hash, read, maintain, write, false);
+            if (outcome == "foreign")
+                status =
+                    "This saved cache belongs to another server or to an older LogLib worker. Deletion across servers is disabled; an administrator can remove orphaned caches with PurgeLogCache. Files were retained.";
+            else if (outcome == "incomplete")
+                status =
+                    "The saved-copy list is incomplete: Ferry omitted entries from the listing, so nothing was deleted.";
+            else
+            {
+                var after = maintain("inventory", root.TrimEnd('/'));
+                if (InventoryIncomplete(after))
+                    status =
+                        "Some saved files were deleted, but the incomplete file list prevents confirming that all were removed.";
+                else if (after.Tables.Contains("Files") && after.Tables["Files"].Rows.Count > 0)
+                    throw Failure("STORAGE_FAILURE", "Some saved cache files remain.");
+                else
+                {
+                    deleted = true;
+                    status =
+                        "Saved cache deleted. Current displayed evidence is unchanged. Future reads may require the original source.";
+                }
+            }
+            ForgetSnapshotMemory(principal, id, hash);
+        }
+        var result = NewSet("CacheManagement");
+        result
+            .Tables[0]
+            .Rows.Add(
+                id,
+                hash,
+                files.Length,
+                bytes,
+                lastUse == DateTime.MinValue ? (object)DBNull.Value : lastUse,
+                lastUse != DateTime.MinValue
+                    && DateTime.UtcNow - lastUse >= TimeSpan.FromSeconds(Limit("CacheSeconds")),
+                deleted,
+                status
+            );
+        return result;
+    }
+    finally
+    {
+        release();
+    }
+}
+// Administrator purge of the caller's saved snapshots that lazy cleanup cannot remove:
+// snapshots owned by another server, by another LogLib worker identity, or left as
+// tombstones by an interrupted deletion. Scope is only the caller's own snapshot data (their
+// principal's cache, in their own UserData), including copies another server saved for that
+// same caller. Only snapshots idle past their lifetime (CacheSeconds), rechecked under the
+// lease, are removed, so a snapshot in use elsewhere is kept; a snapshot with no Ferry
+// timestamps is never removed. Security Manager only. Preview with iDelete=false.
+DataSet PurgeLogCache(
+    bool remove,
+    string principal,
+    Func<bool> administrator,
+    Func<string, DataSet> read,
+    Action<string, byte[], string> write,
+    Func<string, string, DataSet> maintain
+)
+{
+    if (!administrator())
+        throw Failure("ACCESS_DENIED", "Purging orphaned saved caches requires Security Manager.");
+    var inventory = maintain("inventory", "LogLibCache/" + HashText(principal) + "/sources");
+    var files = inventory.Tables.Contains("Files")
+        ? inventory.Tables["Files"].AsEnumerable().ToArray()
+        : new DataRow[0];
+    var snapshots = SavedSnapshots(principal, inventory);
+    var result = NewSet("CacheManagement");
+    string me = StorageWorker();
+    foreach (var snapshot in snapshots.OrderBy(s => s.Value.Item1))
+    {
+        var ids = snapshot.Key.Split('/');
+        string root = StorageRoot(principal, ids[0], ids[1]);
+        var own = files.Where(f => Text(f, "Location__Path").StartsWith(root, StringComparison.Ordinal)).ToArray();
+        long bytes = own.Sum(f =>
+            f.Table.Columns.Contains("ByteLength") && !f.IsNull("ByteLength") ? Convert.ToInt64(f["ByteLength"]) : 0L
+        );
+        object lastUse = Untimed(snapshot.Value) ? (object)DBNull.Value : snapshot.Value.Item1;
+        if (!snapshot.Value.Item2 && Untimed(snapshot.Value))
+        {
+            result
+                .Tables[0]
+                .Rows.Add(
+                    ids[0],
+                    ids[1],
+                    own.Length,
+                    bytes,
+                    lastUse,
+                    false,
+                    false,
+                    "Last use unknown: Ferry reported no timestamps; retained."
+                );
+            continue;
+        }
+        if (!DueForCleanup(snapshot.Value))
+        {
+            result
+                .Tables[0]
+                .Rows.Add(
+                    ids[0],
+                    ids[1],
+                    own.Length,
+                    bytes,
+                    lastUse,
+                    false,
+                    false,
+                    "In use within its lifetime; retained."
+                );
+            continue;
+        }
+        bool deleted = false,
+            expired = true;
+        string status;
+        var release = StorageLease(principal, ids[0], true);
+        if (release == null)
+            status = "In use on this server; retained.";
+        else
+        {
+            try
+            {
+                // Recheck the age under the lease: the listing may be older than a recent use.
+                if (!snapshot.Value.Item2 && !StillExpired(principal, ids[0], ids[1], maintain))
+                {
+                    status = "Used since the listing; retained.";
+                    result.Tables[0].Rows.Add(ids[0], ids[1], own.Length, bytes, lastUse, false, false, status);
+                    continue;
+                }
+                var owner = own.Any(f => Text(f, "Location__Path") == root + "owner.json")
+                    ? CurrentMetadata(root + "owner.json", read, maintain)
+                    : null;
+                string worker = owner == null ? null : SnapshotWorker(owner);
+                string kind =
+                    worker == me ? "Owned by this server"
+                    : worker == null ? "Orphaned (no owner record)"
+                    : worker.EndsWith("/host-v3", StringComparison.Ordinal) ? "Owned by another server"
+                    : "Owned by an older LogLib worker";
+                if (!remove)
+                    status = kind + "; expired. Preview only.";
+                else
+                {
+                    string outcome = RetireSavedSnapshot(principal, ids[0], ids[1], read, maintain, write, true);
+                    deleted = outcome == "deleted";
+                    status = deleted
+                        ? kind + "; expired. Purged."
+                        : "Ferry's listing was incomplete; nothing was purged.";
+                    ForgetSnapshotMemory(principal, ids[0], ids[1]);
+                }
+            }
+            catch (Exception error)
+            {
+                status =
+                    "Purge failed: "
+                    + ProviderOrCode(error)
+                    + "; "
+                    + error.Message;
+            }
+            finally
+            {
+                release();
+            }
+        }
+        result.Tables[0].Rows.Add(ids[0], ids[1], own.Length, bytes, lastUse, expired, deleted, status);
+    }
+    if (InventoryIncomplete(inventory))
+    {
+        var coverage = NewTable("Coverage");
+        result.Tables.Add(coverage);
+        coverage.Rows.Add(
+            "cache",
+            "CacheInventory",
+            "Partial",
+            DBNull.Value,
+            0L,
+            files.Length,
+            files.Length,
+            false,
+            Convert.ToString(inventory.ExtendedProperties["IncompleteReason"]),
+            DBNull.Value,
+            "Ferry omitted entries from the cache listing; some saved caches may not be shown."
+        );
+    }
+    return result;
+}
+DataSet DownloadOpenedLog(
+    DataSet selection,
+    long offset,
+    int length,
+    string principal,
+    Func<bool> authorize,
+    Func<string, DataSet> read,
+    Action<string, byte[], string> write,
+    Func<string, string, DataSet> maintain,
+    Func<string, long, int, DataSet> range
+)
+{
+    // 4 MiB per chunk: the browser transfer size (docs/LOGLIB-LIMITS.md).
+    var selected = SavedSelection(selection, authorize);
+    Range(length, 1, 4 * 1024 * 1024);
+    if (offset < 0)
+        throw Failure("INVALID_REQUEST", "Download offset must be nonnegative.");
+    string id = Text(selected, "SourceId"),
+        hash = Text(selected, "ExpectedContentSha256").ToLowerInvariant(),
+        root = StorageRoot(principal, id, hash);
+    DateTime? lastUse = maintain == null ? null : SavedLastUse(root, maintain);
+    string state = ExpireSavedSnapshot(
+        principal,
+        id,
+        hash,
+        read,
+        maintain,
+        write,
+        maintain == null ? "fresh" : SavedStateAt(lastUse)
+    );
+    if (state != "fresh")
+        throw Failure("NOT_FOUND", "Opened snapshot cache expired.");
+    var release = StorageLease(principal, id, false);
+    try
+    {
+        if (!EnterSavedSnapshot(principal, id, hash, read, write, maintain))
+            throw Failure(
+                "NOT_FOUND",
+                "Opened snapshot cache expired or is being cleaned. Current-source download is a separate action."
+            );
+        var stat = maintain("stat", root + "source.bin");
+        if (!stat.Tables.Contains("Files") || stat.Tables["Files"].Rows.Count != 1)
+            throw Failure("NOT_FOUND", "Opened source snapshot is not saved.");
+        long total = Convert.ToInt64(stat.Tables["Files"].Rows[0]["ByteLength"]);
+        if (total < 0 || total > Limit("MaxFileBytes") || offset > total)
+            throw Failure("INTEGRITY_FAILURE", "Invalid saved source length or offset.");
+        int count = (int)Math.Min(length, total - offset);
+        var artifact = range(root + "source.bin", offset, count);
+        var bytes = StorageBytes(artifact, hash);
+        if (bytes.Length != count)
+            throw Failure("INTEGRITY_FAILURE", "Short saved source range.");
+        var result = NewSet("SnapshotChunk");
+        result
+            .Tables[0]
+            .Rows.Add(
+                id,
+                hash,
+                Text(selected, "Path").Split('/').Last(),
+                offset,
+                total,
+                Convert.ToBase64String(bytes),
+                offset + count == total
+            );
+        // Download keeps the snapshot alive through the same throttled touch as searches.
+        var touch = TouchSnapshot(principal, id, hash, maintain, lastUse);
+        if (touch.Errors.Rows.Count > 0)
+        {
+            result.Tables.Add(NewTable("ErrorData"));
+            foreach (DataRow row in touch.Errors.Rows)
+                result.Tables["ErrorData"].ImportRow(row);
+        }
+        return result;
+    }
+    finally
+    {
+        release();
+    }
+}

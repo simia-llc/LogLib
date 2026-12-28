@@ -1,0 +1,30 @@
+{
+  "2026.100": {
+    "epicorVersion": "5.2.100",
+    "exportVersion": "5.2.100",
+    "applicationFamily": "12.2.100",
+    "ferryTarget": "epicor-12.2-efcore",
+    "nativeApi": "ice-5.2.100",
+    "ef": "efcore",
+    "reportRendering": true
+  },
+  "2025.2": {
+    "epicorVersion": "5.1.100",
+    "exportVersion": "5.1.100",
+    "applicationFamily": "12.1.100",
+    "ferryTarget": "epicor-12.1-ef6",
+    "nativeApi": "ice-5.1.100",
+    "ef": "ef6",
+    "reportRendering": true
+  },
+  "2024.2": {
+    "epicorVersion": "4.3.200",
+    "exportVersion": "4.3.200",
+    "applicationFamily": "11.3.200",
+    "ferryTarget": "epicor-11.3.200-ef6",
+    "nativeApi": "ice-4.3.200",
+    "ef": "ef6",
+    "reportRendering": false,
+    "reportRenderingEvidence": "A native 4.3.200 compile reports CS0246 and CS1061 for SysActivityReportRender: the table does not exist on this lane."
+  }
+}

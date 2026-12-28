@@ -1,0 +1,480 @@
+string[] ExpansionTables()
+{
+    return new[]
+    {
+        "Records",
+        "Nodes",
+        "Attributes",
+        "Exceptions",
+        "ExceptionFrames",
+        "Metrics",
+        "ReferenceValues",
+        "RecordFacts",
+        "SearchValues",
+        "RecordFragments"
+    };
+}
+
+DataSet ExpansionModel()
+{
+    var model = NewSet(
+        "Schema",
+        "File",
+        "Records",
+        "Nodes",
+        "Attributes",
+        "Exceptions",
+        "ExceptionFrames",
+        "Metrics",
+        "ReferenceValues",
+        "ParseCoverage",
+        "RecordFacts"
+    );
+    var search = model.Tables.Add("SearchValues");
+    search.Columns.Add("Ordinal", typeof(int));
+    search.Columns.Add("Value", typeof(string));
+    var fragments = model.Tables.Add("RecordFragments");
+    fragments.Columns.Add("Ordinal", typeof(int));
+    fragments.Columns.Add("Xml", typeof(string));
+    return model;
+}
+
+void IndexExpansion(DataSet batch)
+{
+    if (!batch.Tables.Contains("RecordFragments"))
+    {
+        var fragments = batch.Tables.Add("RecordFragments");
+        fragments.Columns.Add("Ordinal", typeof(int));
+        fragments.Columns.Add("Xml", typeof(string));
+    }
+    if (
+        batch.Tables.Contains("RecordFacts")
+        && batch.Tables["RecordFacts"].Rows.Count == batch.Tables["Records"].Rows.Count
+        && batch.Tables.Contains("SearchValues")
+    )
+        return;
+    // Facts and searchable values are derived once. Search never needs to rebuild
+    // the XML graph; keep value boundaries so text cannot match across two fields.
+    var counts = DiagnosticCounts(batch, () => { });
+    if (!batch.Tables.Contains("RecordFacts"))
+        batch.Tables.Add(NewTable("RecordFacts"));
+    foreach (DataRow row in batch.Tables["Records"].Rows)
+    {
+        var facts = counts[(int)row["Ordinal"]];
+        batch.Tables["RecordFacts"].Rows.Add(row["SourceId"], row["Ordinal"], facts.Item1, facts.Item2, facts.Item3);
+    }
+    if (!batch.Tables.Contains("SearchValues"))
+    {
+        var search = batch.Tables.Add("SearchValues");
+        search.Columns.Add("Ordinal", typeof(int));
+        search.Columns.Add("Value", typeof(string));
+    }
+    var seen = new HashSet<Tuple<int, string>>();
+    foreach (string name in new[] { "Nodes", "Attributes" })
+    foreach (DataRow row in batch.Tables[name].Rows)
+    {
+        string value = Text(row, name == "Nodes" ? "Text" : "Value");
+        if (value.Length > 0 && seen.Add(Tuple.Create((int)row["Ordinal"], value)))
+            batch.Tables["SearchValues"].Rows.Add(row["Ordinal"], value);
+    }
+}
+
+// This is a lossless encoding of the parsed tables, not XML or retained source
+// bytes. Repeated strings share a dictionary within each independently readable
+// batch. No parser, service, stream, or request delegate enters the cache.
+byte[] PackExpansion(DataSet batch)
+{
+    var strings = new Dictionary<string, int>(StringComparer.Ordinal);
+    var values = new List<string>();
+    foreach (string name in ExpansionTables())
+    foreach (DataRow row in batch.Tables[name].Rows)
+    foreach (DataColumn column in row.Table.Columns)
+        if (column.DataType == typeof(string) && !row.IsNull(column))
+        {
+            string value = (string)row[column];
+            if (!strings.ContainsKey(value))
+            {
+                strings.Add(value, values.Count);
+                values.Add(value);
+            }
+        }
+    using (var stream = new MemoryStream())
+    {
+        using (var writer = new BinaryWriter(stream, new UTF8Encoding(false, true), true))
+        {
+            // Format 2: string directory, then each table's rows. Format 3 (below) wraps a
+            // format-2 body in deflate with its uncompressed length.
+            writer.Write(2);
+            writer.Write(values.Count);
+            foreach (string value in values)
+                writer.Write(value);
+            foreach (string name in ExpansionTables())
+            {
+                var table = batch.Tables[name];
+                writer.Write(table.Rows.Count);
+                long sizeAt = stream.Position;
+                writer.Write(0);
+                long start = stream.Position;
+                foreach (DataRow row in table.Rows)
+                foreach (DataColumn column in table.Columns)
+                {
+                    if (column.DataType == typeof(string))
+                    {
+                        writer.Write(row.IsNull(column) ? -1 : strings[(string)row[column]]);
+                        continue;
+                    }
+                    if (column.AllowDBNull)
+                    {
+                        writer.Write(!row.IsNull(column));
+                        if (row.IsNull(column))
+                            continue;
+                    }
+                    object value = row[column];
+                    if (column.DataType == typeof(int))
+                        writer.Write((int)value);
+                    else if (column.DataType == typeof(long))
+                        writer.Write((long)value);
+                    else if (column.DataType == typeof(bool))
+                        writer.Write((bool)value);
+                    else if (column.DataType == typeof(decimal))
+                        writer.Write((decimal)value);
+                    else if (column.DataType == typeof(DateTime))
+                        writer.Write(((DateTime)value).ToBinary());
+                    else
+                        throw Failure("INTEGRITY_FAILURE", "Unsupported parsed expansion field.");
+                }
+                long end = stream.Position;
+                stream.Position = sizeAt;
+                writer.Write(checked((int)(end - start)));
+                stream.Position = end;
+            }
+        }
+        var raw = stream.ToArray();
+        using (var compressed = new MemoryStream())
+        {
+            using (var header = new BinaryWriter(compressed, Encoding.UTF8, true))
+            {
+                header.Write(3);
+                header.Write(raw.Length);
+            }
+            using (
+                var deflate = new System.IO.Compression.DeflateStream(
+                    compressed,
+                    System.IO.Compression.CompressionLevel.Fastest,
+                    true
+                )
+            )
+                deflate.Write(raw, 0, raw.Length);
+            return compressed.ToArray();
+        }
+    }
+}
+
+DataSet UnpackExpansion(
+    DataSet expansion,
+    byte[] packed,
+    bool queryOnly,
+    bool textSearch,
+    int first = 1,
+    int last = Int32.MaxValue
+)
+{
+    try
+    {
+        return UnpackExpansionCore(expansion, packed, queryOnly, textSearch, first, last);
+    }
+    catch (Exception error)
+        when (error is IOException
+            || error is ArgumentException
+            || error is OverflowException
+            || error is IndexOutOfRangeException
+            || error is DataException
+        )
+    {
+        throw Failure("INTEGRITY_FAILURE", "Saved expansion encoding is malformed or outside its declared bounds.");
+    }
+}
+DataSet UnpackExpansionCore(DataSet expansion, byte[] packed, bool queryOnly, bool textSearch, int first, int last)
+{
+    // Format 3 is deflate around a format-2 body; unwrap it first (see PackExpansion).
+    if (packed.Length >= 8 && BitConverter.ToInt32(packed, 0) == 3)
+    {
+        int length = BitConverter.ToInt32(packed, 4);
+        if (length < 8 || length > Limit("MaxParsedBytes"))
+            throw Failure("INTEGRITY_FAILURE", "Compressed batch declares an invalid working size.");
+        var raw = new byte[length];
+        try
+        {
+            using (var input = new MemoryStream(packed, 8, packed.Length - 8, false))
+            using (
+                var deflate = new System.IO.Compression.DeflateStream(
+                    input,
+                    System.IO.Compression.CompressionMode.Decompress
+                )
+            )
+            using (var output = new MemoryStream(raw, 0, raw.Length, true, true))
+            {
+                deflate.CopyTo(output);
+                if (output.Position != length)
+                    throw Failure("INTEGRITY_FAILURE", "Compressed batch is incomplete.");
+            }
+        }
+        catch (InvalidDataException)
+        {
+            throw Failure("INTEGRITY_FAILURE", "Compressed batch is malformed.");
+        }
+        catch (NotSupportedException)
+        {
+            throw Failure("INTEGRITY_FAILURE", "Compressed batch exceeds its declared size.");
+        }
+        packed = raw;
+    }
+    var batch = ExpansionModel();
+    foreach (string name in new[] { "Schema", "File", "ParseCoverage" })
+    foreach (DataRow row in expansion.Tables[name].Rows)
+        batch.Tables[name].ImportRow(row);
+    using (var stream = new MemoryStream(packed, false))
+    using (var reader = new BinaryReader(stream, new UTF8Encoding(false, true)))
+    {
+        if (reader.ReadInt32() != 2)
+            throw Failure("INTEGRITY_FAILURE", "Unsupported parsed expansion version.");
+        int stringCount = reader.ReadInt32();
+        if (stringCount < 0 || stringCount > stream.Length - stream.Position)
+            throw Failure("INTEGRITY_FAILURE", "Invalid expansion string directory.");
+        var strings = new string[stringCount];
+        for (int i = 0; i < strings.Length; i++)
+            strings[i] = reader.ReadString();
+        foreach (string name in ExpansionTables())
+        {
+            var table = batch.Tables[name];
+            int rows = reader.ReadInt32(),
+                size = reader.ReadInt32();
+            if (rows < 0 || size < 0 || size > stream.Length - stream.Position || rows > size)
+                throw Failure("INTEGRITY_FAILURE", "Invalid expansion table range.");
+            if (
+                queryOnly
+                && (
+                    new[] { "Nodes", "Attributes", "ExceptionFrames", "Metrics", "RecordFragments" }.Contains(name)
+                    || name == "SearchValues" && !textSearch
+                )
+            )
+            {
+                stream.Position += size;
+                continue;
+            }
+            long end = stream.Position + size;
+            table.BeginLoadData();
+            for (int i = 0; i < rows; i++)
+            {
+                var cells = new object[table.Columns.Count];
+                foreach (DataColumn column in table.Columns)
+                {
+                    object value;
+                    if (column.DataType == typeof(string))
+                    {
+                        int index = reader.ReadInt32();
+                        if (index < -1 || index >= strings.Length)
+                            throw Failure("INTEGRITY_FAILURE", "Invalid expansion string reference.");
+                        value = index == -1 ? (object)DBNull.Value : strings[index];
+                    }
+                    else if (column.AllowDBNull && !reader.ReadBoolean())
+                        value = DBNull.Value;
+                    else if (column.DataType == typeof(int))
+                        value = reader.ReadInt32();
+                    else if (column.DataType == typeof(long))
+                        value = reader.ReadInt64();
+                    else if (column.DataType == typeof(bool))
+                        value = reader.ReadBoolean();
+                    else if (column.DataType == typeof(decimal))
+                        value = reader.ReadDecimal();
+                    else if (column.DataType == typeof(DateTime))
+                        value = DateTime.FromBinary(reader.ReadInt64());
+                    else
+                        throw Failure("INTEGRITY_FAILURE", "Unsupported parsed expansion field.");
+                    cells[column.Ordinal] = value;
+                }
+                table.Rows.Add(cells);
+            }
+            table.EndLoadData();
+            if (stream.Position != end)
+                throw Failure("INTEGRITY_FAILURE", "Parsed expansion table size differs.");
+        }
+        if (stream.Position != stream.Length)
+            throw Failure("INTEGRITY_FAILURE", "Unexpected parsed expansion data.");
+    }
+    if (!queryOnly)
+        foreach (DataRow fragment in batch.Tables["RecordFragments"].Rows)
+        {
+            int ordinal = (int)fragment["Ordinal"];
+            if (ordinal < first || ordinal > last)
+                continue;
+            var options = NewSet("ParseOptions");
+            var file = Single(expansion, "File");
+            options.Tables[0].Rows.Add(file["SourceId"], file["FileName"], file["ContentSha256"]);
+            var expected = batch.Tables["Records"].AsEnumerable().Single(r => (int)r["Ordinal"] == ordinal);
+            string principal = expansion.ExtendedProperties["CachePrincipal"] as string;
+            string identity =
+                Text(file, "SourceId")
+                + ":"
+                + Text(file, "ContentSha256")
+                + ":"
+                + ordinal
+                + ":"
+                + Text(expected, "RecordHash");
+            // ServerLogs has already checked current authority. Pure visitors do not
+            // carry an authenticated principal and do not enter this internal cache.
+            DataSet detail =
+                principal == null
+                    ? null
+                    : CachedSnapshot(
+                        principal,
+                        "record-detail-v1",
+                        identity,
+                        () => true,
+                        NowMilliseconds,
+                        () => DateTime.UtcNow
+                    );
+            if (detail == null)
+            {
+                using (var input = new StringReader((string)fragment["Xml"]))
+                    detail = ParseFile(input, options);
+                expansion.ExtendedProperties["DetailParses"] =
+                    (
+                        expansion.ExtendedProperties["DetailParses"] is int
+                            ? (int)expansion.ExtendedProperties["DetailParses"]
+                            : 0
+                    ) + 1;
+                // Checked before caching so a parse that does not match the saved identity is
+                // never cached; the check after this block covers cache hits too.
+                if (
+                    !(bool)Single(detail, "Schema")["Complete"]
+                    || detail.Tables["Records"].Rows.Count != 1
+                    || Text(detail.Tables["Records"].Rows[0], "RecordHash") != Text(expected, "RecordHash")
+                )
+                    throw Failure("INTEGRITY_FAILURE", "Saved record fragment identity differs.");
+                if (principal != null)
+                {
+                    var completed = detail;
+                    completed.ExtendedProperties["Durable"] = expansion.ExtendedProperties["Durable"] ?? false;
+                    detail = Cached(
+                        principal,
+                        "record-detail-v1",
+                        identity,
+                        false,
+                        true,
+                        () => completed,
+                        () => true,
+                        NowMilliseconds,
+                        () => DateTime.UtcNow
+                    );
+                }
+            }
+            else
+                expansion.ExtendedProperties["DetailCacheHits"] =
+                    (
+                        expansion.ExtendedProperties["DetailCacheHits"] is int
+                            ? (int)expansion.ExtendedProperties["DetailCacheHits"]
+                            : 0
+                    ) + 1;
+            if (
+                !(bool)Single(detail, "Schema")["Complete"]
+                || detail.Tables["Records"].Rows.Count != 1
+                || Text(detail.Tables["Records"].Rows[0], "RecordHash") != Text(expected, "RecordHash")
+            )
+                throw Failure("INTEGRITY_FAILURE", "Saved record fragment identity differs.");
+            foreach (string name in new[] { "Nodes", "Attributes", "ExceptionFrames", "Metrics" })
+            foreach (DataRow row in detail.Tables[name].Rows)
+            {
+                row["Ordinal"] = ordinal;
+                batch.Tables[name].ImportRow(row);
+            }
+        }
+    return batch;
+}
+
+DataSet ExpandFile(
+    TextReader reader,
+    DataSet options,
+    Func<DataSet, bool> consume,
+    long retentionBytes,
+    bool searchFirst = false
+)
+{
+    var packed = new DataTable("ExpandedBatches");
+    packed.Columns.Add("First", typeof(int));
+    packed.Columns.Add("Last", typeof(int));
+    packed.Columns.Add("Data", typeof(byte[]));
+    // Leave space for the small metadata tables and per-batch DataTable storage.
+    long weight = 32768;
+    bool retaining = weight <= retentionBytes,
+        consuming = true;
+    // Batch ranges are contiguous ordinal ranges. A skipped oversized record has no row
+    // but keeps its ordinal, so it belongs to the range of the batch that follows it.
+    int nextFirst = 1;
+    Func<DataSet, bool> accept = batch =>
+    {
+        IndexExpansion(batch);
+        if (retaining)
+        {
+            var data = PackExpansion(batch);
+            // 512 bytes estimates the ExpandedBatches row that holds this batch.
+            weight += data.LongLength + 512;
+            if (weight <= retentionBytes)
+            {
+                int last = (int)Single(batch, "ParseCoverage")["Records"];
+                packed.Rows.Add(nextFirst, last, data);
+                nextFirst = last + 1;
+            }
+            else
+            {
+                packed.Rows.Clear();
+                retaining = false;
+            }
+        }
+        if (consuming)
+            consuming = consume(batch);
+        // The requested range can finish before expansion does. Complete every
+        // file for reuse; a cache retention decision never shortens the scan.
+        return true;
+    };
+    var scan = searchFirst ? ParseSearchBatched(reader, options, accept) : ParseFileBatched(reader, options, accept);
+    int total = (int)Single(scan, "ParseCoverage")["Records"];
+    if (retaining && (bool)Single(scan, "ParseCoverage")["Complete"] && nextFirst <= total)
+    {
+        // Skipped records after the last retained record still belong to the directory.
+        if (packed.Rows.Count > 0)
+            packed.Rows[packed.Rows.Count - 1]["Last"] = total;
+        else
+        {
+            var empty = PackExpansion(ExpansionModel());
+            // The same 512-byte row estimate as above.
+            weight += empty.LongLength + 512;
+            if (weight <= retentionBytes)
+                packed.Rows.Add(1, total, empty);
+            else
+                retaining = false;
+        }
+    }
+    scan.Tables.Add(packed);
+    scan.Tables["File"].Rows[0]["AccountedBytes"] = weight;
+    return scan;
+}
+
+DataSet VisitExpansion(
+    DataSet expansion,
+    Func<DataSet, bool> consume,
+    int first,
+    int last,
+    bool queryOnly = false,
+    bool textSearch = true
+)
+{
+    foreach (DataRow row in expansion.Tables["ExpandedBatches"].Rows)
+    {
+        if ((int)row["Last"] < first || (int)row["First"] > last)
+            continue;
+        if (!consume(UnpackExpansion(expansion, (byte[])row["Data"], queryOnly, textSearch, first, last)))
+            break;
+    }
+    return expansion;
+}

@@ -1,0 +1,1668 @@
+// Request-scoped injected storage. Pure parser delegates never call this adapter.
+// Persistent identities are independent of the library build ID.
+string StorageFormat()
+{
+    return "search-first-v5";
+}
+string StorageRoot(string principal, string source, string hash)
+{
+    if (String.IsNullOrEmpty(principal) || !ValidHash(source) || !ValidHash(hash))
+        throw Failure("INVALID_REQUEST", "Invalid saved snapshot identity.");
+    return "LogLibCache/" + HashText(principal) + "/sources/" + source + "/" + hash.ToLowerInvariant() + "/";
+}
+DataSet StorageRequest(string name, params object[] pairs)
+{
+    var data = new DataSet("FerryRequest");
+    var table = data.Tables.Add(name);
+    for (int i = 0; i < pairs.Length; i += 2)
+        table.Columns.Add((string)pairs[i], pairs[i + 1].GetType());
+    table.Rows.Add(pairs.Where((x, i) => i % 2 == 1).ToArray());
+    return data;
+}
+// Small immutable manifests survive payload pressure; bounded separately from expanded
+// data and never retain services, delegates, streams or caller objects. Budgets (1 MiB per
+// document, 32 per principal, 128 and 16 MiB per worker) are operating defaults
+// (docs/LOGLIB-LIMITS.md). A larger document is still used; it is only not kept in memory.
+DataSet SavedMetadata(string path, Func<string, DataSet> read, DataSet seed = null, bool forget = false)
+{
+    var fresh = Tuple.Create(new object(), new Dictionary<string, Tuple<string, DateTime, byte[], string>>());
+    var registry =
+        (Tuple<object, Dictionary<string, Tuple<string, DateTime, byte[], string>>>)(
+            MemoryCache.Default.AddOrGetExisting(
+                "LogLib.metadata.v1",
+                fresh,
+                new CacheItemPolicy { Priority = CacheItemPriority.NotRemovable }
+            ) ?? fresh
+        );
+    string scope = path.Split('/')[1];
+    DateTime now = DateTime.UtcNow;
+    DataSet Expose(Tuple<string, DateTime, byte[], string> entry)
+    {
+        return StorageRequest(
+            "Acquisition",
+            "Bytes",
+            (byte[])entry.Item3.Clone(),
+            "ContentSha256",
+            entry.Item4,
+            "CleanupCode",
+            "",
+            "SnapshotId",
+            "",
+            "CleanupUncertain",
+            false
+        );
+    }
+    lock (registry.Item1)
+    {
+        foreach (var expired in registry.Item2.Where(x => x.Value.Item2 <= now).Select(x => x.Key).ToArray())
+            registry.Item2.Remove(expired);
+        if (forget)
+        {
+            registry.Item2.Remove(path);
+            return null;
+        }
+        Tuple<string, DateTime, byte[], string> entry;
+        if (seed == null && registry.Item2.TryGetValue(path, out entry))
+        {
+            registry.Item2[path] = Tuple.Create(
+                entry.Item1,
+                now.AddSeconds(Limit("CacheSeconds")),
+                entry.Item3,
+                entry.Item4
+            );
+            return Expose(entry);
+        }
+    }
+    var value = seed ?? read(path);
+    if (value == null)
+        return null;
+    var row = Single(value, "Acquisition");
+    var bytes = StorageBytes(value);
+    // 1 MiB per document: the metadata budget described above.
+    if (bytes.Length > 1048576)
+        return value;
+    lock (registry.Item1)
+    {
+        registry.Item2.Remove(path);
+        // 128 documents and 16 MiB per worker, 32 documents per principal (see above).
+        while (
+            registry.Item2.Count >= 128
+            || registry.Item2.Count(x => x.Value.Item1 == scope) >= 32
+            || registry.Item2.Sum(x => x.Value.Item3.LongLength + 1024) + bytes.LongLength + 1024 > 16 * 1024 * 1024
+        )
+        {
+            var oldest = registry.Item2.Where(x => x.Value.Item1 == scope).OrderBy(x => x.Value.Item2).FirstOrDefault();
+            if (oldest.Key == null)
+                oldest = registry.Item2.OrderBy(x => x.Value.Item2).First();
+            registry.Item2.Remove(oldest.Key);
+        }
+        registry.Item2[path] = Tuple.Create(
+            scope,
+            now.AddSeconds(Limit("CacheSeconds")),
+            (byte[])bytes.Clone(),
+            Text(row, "ContentSha256")
+        );
+    }
+    return value;
+}
+// The per-process manifest cache serves content only. Existence and ownership decisions
+// use this: Ferry's stat proves the file still exists, and its PublishedSha256 proves the
+// cached bytes are the current publication. Without that proof the file is read again.
+// So a snapshot deleted or re-saved by another process or server is never mistaken for
+// one this process still knows.
+DataSet CurrentMetadata(string path, Func<string, DataSet> read, Func<string, string, DataSet> maintain)
+{
+    if (maintain != null)
+    {
+        var facts = maintain("stat", path);
+        var file =
+            facts.Tables.Contains("Files") && facts.Tables["Files"].Rows.Count == 1
+                ? facts.Tables["Files"].Rows[0]
+                : null;
+        if (file == null)
+        {
+            SavedMetadata(path, null, null, true);
+            return null;
+        }
+        string published = Text(file, "Provider__PublishedSha256");
+        if (published.Length > 0)
+        {
+            var cached = SavedMetadataHash(path);
+            if (cached != null && String.Equals(cached, published, StringComparison.OrdinalIgnoreCase))
+                return SavedMetadata(path, read);
+        }
+    }
+    var current = read(path);
+    if (current == null)
+    {
+        SavedMetadata(path, null, null, true);
+        return null;
+    }
+    return SavedMetadata(path, read, current);
+}
+string SavedMetadataHash(string path)
+{
+    var registry =
+        MemoryCache.Default.Get("LogLib.metadata.v1")
+        as Tuple<object, Dictionary<string, Tuple<string, DateTime, byte[], string>>>;
+    if (registry == null)
+        return null;
+    lock (registry.Item1)
+    {
+        Tuple<string, DateTime, byte[], string> entry;
+        return registry.Item2.TryGetValue(path, out entry) && entry.Item2 > DateTime.UtcNow ? entry.Item4 : null;
+    }
+}
+// One ErrorData row with every recovery fact the failure carries.
+void AddErrorRow(DataTable errors, object sourceId, string stage, string code, Exception error, string message)
+{
+    errors.Rows.Add(
+        sourceId ?? DBNull.Value,
+        stage,
+        code,
+        error == null ? DBNull.Value : error.Data["LogLib.ProviderCode"] ?? DBNull.Value,
+        message,
+        error != null && Flag(error, "LogLib.Retryable"),
+        error != null && Flag(error, "LogLib.Uncertain"),
+        error == null ? DBNull.Value : error.Data["LogLib.CleanupCode"] ?? DBNull.Value,
+        error == null ? DBNull.Value : error.Data["LogLib.SnapshotId"] ?? DBNull.Value
+    );
+}
+// Ferry Sandbox metadata recovery (capabilities.metadataRecoveryVersion). The answer is
+// reused for one cache lifetime (CacheSeconds) so a retention touch does not pay an extra
+// describe call each time; a Ferry upgrade is seen within that lifetime.
+long MetadataRecoveryVersion(
+    Func<
+        string,
+        DataSet,
+        (
+            DataSet Data,
+            string Bytes,
+            bool Success,
+            string Code,
+            string Message,
+            bool Retryable,
+            bool Uncertain,
+            string Cursor
+        )
+    > invoke,
+    string plugin
+)
+{
+    string key = "LogLib.ferry.metadataRecovery.v1:" + plugin;
+    var known = MemoryCache.Default.Get(key);
+    if (known is long)
+        return (long)known;
+    var request = new DataSet("FerryRequest");
+    var header = request.Tables.Add("Request");
+    header.Columns.Add("Plugin", typeof(string));
+    header.Rows.Add(plugin);
+    (
+        DataSet Data,
+        string Bytes,
+        bool Success,
+        string Code,
+        string Message,
+        bool Retryable,
+        bool Uncertain,
+        string Cursor
+    ) reply;
+    try
+    {
+        reply = invoke("describe", request);
+    }
+    catch (Exception)
+    {
+        // A failed describe means no metadata recovery: the retention touch is then sent
+        // without an operation ID, so an uncertain outcome cannot be reconciled by ID.
+        return 0;
+    }
+    if (!reply.Success || reply.Data == null)
+        return 0;
+    long version = 0;
+    foreach (DataTable table in reply.Data.Tables)
+    {
+        foreach (DataColumn column in table.Columns)
+            if (
+                String.Equals(
+                    column.ColumnName,
+                    "Capabilities__MetadataRecoveryVersion",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+                foreach (DataRow row in table.Rows)
+                {
+                    long value;
+                    if (
+                        !row.IsNull(column)
+                        && Int64.TryParse(
+                            Convert.ToString(row[column], CultureInfo.InvariantCulture),
+                            NumberStyles.Integer,
+                            CultureInfo.InvariantCulture,
+                            out value
+                        )
+                    )
+                        version = Math.Max(version, value);
+                }
+        if (table.TableName == "CapabilityValues" && table.Columns.Contains("Field") && table.Columns.Contains("Value"))
+            foreach (DataRow row in table.Rows)
+            {
+                long value;
+                if (
+                    Text(row, "Field") == "metadataRecoveryVersion"
+                    && Int64.TryParse(Text(row, "Value"), NumberStyles.Integer, CultureInfo.InvariantCulture, out value)
+                )
+                    version = Math.Max(version, value);
+            }
+    }
+    MemoryCache.Default.Set(key, version, DateTimeOffset.UtcNow.AddSeconds(Limit("CacheSeconds")));
+    return version;
+}
+// Verifies a completed publication receipt against the artifact that was prepared: status,
+// destination verification, hash, length and the exact Sandbox destination.
+void CheckPublicationReceipt(DataSet receipt, string plugin, string path, string hash, long length)
+{
+    var facts = Single(receipt, "Result");
+    if (Text(facts, "Status") != "complete")
+        throw Failure(
+            "STORAGE_FAILURE",
+            "Cache publication has not completed; retain the transfer identity."
+        );
+    string prefix = facts.Table.Columns.Contains("Receipt__Status") ? "Receipt__" : "";
+    if (
+        !facts.Table.Columns.Contains(prefix + "DestinationVerified")
+        || !(facts[prefix + "DestinationVerified"] is bool)
+        || !(bool)facts[prefix + "DestinationVerified"]
+        || Text(facts, prefix + "Sha256") != hash
+        || !facts.Table.Columns.Contains(prefix + "ByteLength")
+        || Convert.ToInt64(facts[prefix + "ByteLength"]) != length
+        || Text(facts, prefix + "Destination__Plugin") != plugin
+        || Text(facts, prefix + "Destination__Location__Folder") != "UserData"
+        || Text(facts, prefix + "Destination__Location__Path") != path
+    )
+        throw Failure(
+            "INTEGRITY_FAILURE",
+            "Cache publication receipt does not match the prepared artifact."
+        );
+}
+// Lists every saved cache file under a list request, following the provider's cursor to the
+// end. Only a missing root on the first page proves an empty cache; an incomplete listing is
+// marked in ExtendedProperties, never treated as complete.
+DataSet ListCacheInventory(
+    Func<
+        string,
+        DataSet,
+        (
+            DataSet Data,
+            string Bytes,
+            bool Success,
+            string Code,
+            string Message,
+            bool Retryable,
+            bool Uncertain,
+            string Cursor
+        )
+    > invoke,
+    string op,
+    DataSet request
+)
+{
+    var t = request.Tables["Request"];
+    t.Columns.Add("Recursive", typeof(bool));
+    t.Columns.Add("Kind", typeof(string));
+    t.Columns.Add("PageSize", typeof(int));
+    t.Columns.Add("Cursor", typeof(string));
+    t.Rows[0]["Recursive"] = true;
+    t.Rows[0]["Kind"] = "file";
+    t.Rows[0]["PageSize"] = 200;
+    t.Rows[0]["Cursor"] = "";
+    DataSet all = null;
+    var cursors = new HashSet<string>();
+    bool incomplete = false;
+    string reason = "";
+    long omitted = 0;
+    do
+    {
+        var part = invoke(op, request);
+        if (!part.Success)
+        {
+            // Only a missing root on the first page proves an empty cache.
+            if (part.Code == "NOT_FOUND" && all == null)
+                return new DataSet();
+            var failure = Failure("STORAGE_FAILURE", "Cache inventory failed: " + part.Code);
+            failure.Data["LogLib.ProviderCode"] = part.Code;
+            failure.Data["LogLib.Retryable"] = part.Retryable;
+            failure.Data["LogLib.Uncertain"] = part.Uncertain;
+            throw failure;
+        }
+        if (
+            part.Data != null
+            && part.Data.Tables.Contains("Result")
+            && part.Data.Tables["Result"].Rows.Count == 1
+        )
+        {
+            var facts = part.Data.Tables["Result"].Rows[0];
+            if (
+                facts.Table.Columns.Contains("Incomplete")
+                && !facts.IsNull("Incomplete")
+                && Convert.ToBoolean(facts["Incomplete"], CultureInfo.InvariantCulture)
+            )
+            {
+                incomplete = true;
+                if (Text(facts, "IncompleteReason").Length > 0)
+                    reason = Text(facts, "IncompleteReason");
+                long count;
+                if (
+                    Int64.TryParse(
+                        Text(facts, "OmittedEntries"),
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out count
+                    )
+                )
+                    omitted += count;
+            }
+        }
+        var files = part.Data == null || !part.Data.Tables.Contains("Files") ? null : part.Data.Tables["Files"];
+        if (all == null)
+        {
+            all = new DataSet("Inventory");
+            if (files != null)
+                all.Tables.Add(files.Copy());
+        }
+        else if (files != null)
+        {
+            if (!all.Tables.Contains("Files"))
+                all.Tables.Add(files.Clone());
+            foreach (DataRow file in files.Rows)
+                all.Tables["Files"].ImportRow(file);
+        }
+        if (String.IsNullOrEmpty(part.Cursor))
+            break;
+        if (!cursors.Add(part.Cursor))
+            throw Failure("INTEGRITY_FAILURE", "Cache inventory repeated its cursor.");
+        t.Rows[0]["Cursor"] = part.Cursor;
+    } while (true);
+    if (incomplete)
+    {
+        all.ExtendedProperties["Incomplete"] = true;
+        all.ExtendedProperties["IncompleteReason"] =
+            reason.Length > 0 ? reason : "Ferry omitted entries from the cache listing.";
+        all.ExtendedProperties["OmittedEntries"] = omitted;
+    }
+    return all;
+}
+(
+    Func<string, DataSet> Read,
+    Action<string, byte[], string> Write,
+    Func<string, string, DataSet> Maintain,
+    Func<string, long, int, DataSet> Range,
+    Func<DataTable> Pending
+) FerryStorage(
+    Func<
+        string,
+        DataSet,
+        (
+            DataSet Data,
+            string Bytes,
+            bool Success,
+            string Code,
+            string Message,
+            bool Retryable,
+            bool Uncertain,
+            string Cursor
+        )
+    > invoke
+)
+{
+    const string plugin = "FerrySandbox/FerryPlugin_SandboxFolder";
+    // Settled outcomes that still need reporting, such as a verified publication whose
+    // transfer could not be closed. The caller merges these rows into oErrorData.
+    var pending = NewTable("ErrorData");
+    void CheckPath(string path)
+    {
+        if (
+            !Regex.IsMatch(path, @"^LogLibCache/[a-f0-9]{64}/sources/[a-f0-9]{64}/[a-f0-9]{64}/[a-zA-Z0-9/._-]+$")
+            || path.Contains("..")
+        )
+            throw Failure("INVALID_REQUEST", "Invalid internal cache location.");
+    }
+    DataSet Read(string path)
+    {
+        CheckPath(path);
+        try
+        {
+            // Read bound: the expansion and source budgets plus 1 MiB of manifest headroom,
+            // so no artifact LogLib saves can exceed it.
+            return ReadFerryArtifact(
+                invoke,
+                plugin,
+                "UserData",
+                path,
+                Limit("CacheEntryBytes") + Limit("MaxFileBytes") + 1048576,
+                true
+            );
+        }
+        catch (Exception error)
+        {
+            if (Convert.ToString(error.Data["LogLib.Code"]) == "NOT_FOUND")
+                return null;
+            throw;
+        }
+    }
+    void Write(string path, byte[] bytes, string hash)
+    {
+        CheckPath(path);
+        if (!ValidHash(hash))
+            throw Failure("INVALID_REQUEST", "Prepared artifact needs its content hash.");
+        string requestId = Guid.NewGuid().ToString("N");
+        bool admitted = false,
+            settled = false;
+        DataSet Call(string operation, DataSet request)
+        {
+            (
+                DataSet Data,
+                string Bytes,
+                bool Success,
+                string Code,
+                string Message,
+                bool Retryable,
+                bool Uncertain,
+                string Cursor
+            ) reply;
+            try
+            {
+                reply = invoke(operation, request);
+            }
+            catch (Exception cause)
+            {
+                var failure = Failure("STORAGE_FAILURE", "Saved snapshot transport failed: " + operation);
+                failure.Data["LogLib.Uncertain"] = true;
+                failure.Data["LogLib.SnapshotId"] = requestId;
+                failure.Data["LogLib.ProviderCode"] = cause.Data["LogLib.Code"] ?? "TRANSPORT_FAILURE";
+                throw failure;
+            }
+            if (!reply.Success)
+            {
+                var error = Failure("STORAGE_FAILURE", "Saved snapshot write failed: " + operation);
+                error.Data["LogLib.ProviderCode"] = reply.Code;
+                error.Data["LogLib.Uncertain"] = reply.Uncertain;
+                error.Data["LogLib.Retryable"] = reply.Retryable;
+                error.Data["LogLib.SnapshotId"] = requestId;
+                throw error;
+            }
+            return reply.Data;
+        }
+        DataSet Id()
+        {
+            return StorageRequest("Request", "RequestId", requestId);
+        }
+        try
+        {
+            // 16 MiB server-to-server upload chunk (docs/LOGLIB-LIMITS.md).
+            var begin = StorageRequest(
+                "Request",
+                "RequestId",
+                requestId,
+                "OnExists",
+                "fail",
+                "RequestedChunkBytes",
+                16 * 1024 * 1024
+            );
+            begin.Tables.Add(
+                StorageRequest(
+                    "Source",
+                    "FileName",
+                    path.Split('/').Last(),
+                    "ByteLength",
+                    bytes.LongLength,
+                    "Sha256",
+                    hash
+                )
+                    .Tables[0]
+                    .Copy()
+            );
+            begin.Tables.Add(StorageRequest("Destination", "Plugin", plugin).Tables[0].Copy());
+            begin.Tables.Add(
+                StorageRequest("Destination__Location", "Folder", "UserData", "Path", path).Tables[0].Copy()
+            );
+            Call("upload.begin", begin);
+            admitted = true;
+            var carrier = Call("upload.acquire", Id());
+            var table = carrier == null ? null : carrier.Tables["StageCopy"];
+            if (
+                table == null
+                || table.Rows.Count != 1
+                || !table.Columns.Contains("ContractVersion")
+                || !table.Columns.Contains("Copy")
+                || !(table.Rows[0]["ContractVersion"] is int)
+                || (int)table.Rows[0]["ContractVersion"] != 1
+                || !(table.Rows[0]["Copy"] is Func<Stream, Action<long>, long>)
+            )
+                throw Failure("INTEGRITY_FAILURE", "Invalid native staging capability.");
+            using (var input = new MemoryStream(bytes, false))
+                if (((Func<Stream, Action<long>, long>)table.Rows[0]["Copy"])(input, null) != bytes.LongLength)
+                    throw Failure("INTEGRITY_FAILURE", "Native staging length differs.");
+            DataSet receipt = null;
+            try
+            {
+                receipt = Call("upload.publish", Id());
+            }
+            catch (Exception error)
+            {
+                if (!Flag(error, "LogLib.Uncertain"))
+                    throw;
+                // Reconcile the SAME identity once. Never start a replacement after uncertainty.
+                // A failed reconcile proves nothing: the publication stays uncertain and is
+                // never canceled. Its own code travels as the cleanup code.
+                DataSet reconciled;
+                try
+                {
+                    reconciled = Call("upload.reconcile", Id());
+                }
+                catch (Exception reconcileError)
+                {
+                    error.Data["LogLib.Uncertain"] = true;
+                    error.Data["LogLib.CleanupCode"] = reconcileError.Data["LogLib.ProviderCode"]
+                        ?? reconcileError.Data["LogLib.Code"]
+                        ?? "RECONCILE_FAILED";
+                    throw error;
+                }
+                // A malformed reconcile reply proves nothing either.
+                string outcome;
+                try
+                {
+                    outcome = Text(Single(reconciled, "Result"), "Status");
+                }
+                catch (Exception)
+                {
+                    error.Data["LogLib.Uncertain"] = true;
+                    error.Data["LogLib.CleanupCode"] = "RECONCILE_REPLY_INVALID";
+                    throw error;
+                }
+                if (outcome == "notCommitted")
+                {
+                    // Ferry proved the publication did not land and returned the transfer to
+                    // ready. This is a definite failure: cancel and close it below.
+                    var definite = Failure(
+                        "STORAGE_FAILURE",
+                        "Cache publication did not commit; the transfer was canceled."
+                    );
+                    definite.Data["LogLib.ProviderCode"] = error.Data["LogLib.ProviderCode"] ?? "NOT_COMMITTED";
+                    definite.Data["LogLib.Uncertain"] = false;
+                    throw definite;
+                }
+                if (outcome != "complete")
+                    throw;
+                receipt = reconciled;
+            }
+            // Publish answered success, so the artifact may exist. A receipt that cannot be read
+            // or does not match is uncertain, never a reason to cancel the transfer.
+            try
+            {
+                CheckPublicationReceipt(receipt, plugin, path, hash, bytes.LongLength);
+            }
+            catch (Exception shape)
+            {
+                shape.Data["LogLib.Uncertain"] = true;
+                throw;
+            }
+            settled = true;
+            // The artifact is published and verified. A close failure is pending cleanup,
+            // not a failed save.
+            try
+            {
+                Call("upload.close", Id());
+            }
+            catch (Exception closeError)
+            {
+                closeError.Data["LogLib.CleanupCode"] = closeError.Data["LogLib.ProviderCode"]
+                    ?? closeError.Data["LogLib.Code"];
+                closeError.Data["LogLib.SnapshotId"] = requestId;
+                AddErrorRow(
+                    pending,
+                    DBNull.Value,
+                    "CacheCleanup",
+                    "STORAGE_CLEANUP_PENDING",
+                    closeError,
+                    "Saved cache artifact was published and verified; closing its transfer failed."
+                );
+            }
+        }
+        catch (Exception error)
+        {
+            error.Data["LogLib.SnapshotId"] = requestId;
+            if (admitted && !settled && !Flag(error, "LogLib.Uncertain"))
+            {
+                try
+                {
+                    Call("upload.cancel", Id());
+                    Call("upload.close", Id());
+                }
+                catch (Exception cleanup)
+                {
+                    error.Data["LogLib.CleanupCode"] = cleanup.Data["LogLib.ProviderCode"]
+                        ?? cleanup.Data["LogLib.Code"];
+                }
+            }
+            throw;
+        }
+    }
+    // A request to one provider operation. Plugin extensions travel through plugin.call.
+    DataSet OperationRequest(string path, string operation, string operationId)
+    {
+        var request = FerryRequest(plugin, "UserData", path, operation, "", 0, 0);
+        var header = request.Tables["Request"];
+        if (operation.StartsWith("metadata.", StringComparison.Ordinal))
+        {
+            header.Columns.Add("PluginOperation", typeof(string));
+            header.Rows[0]["PluginOperation"] = operation;
+        }
+        if (operationId.Length > 0)
+        {
+            header.Columns.Add("OperationId", typeof(string));
+            header.Rows[0]["OperationId"] = operationId;
+        }
+        return request;
+    }
+    (
+        DataSet Data,
+        string Bytes,
+        bool Success,
+        string Code,
+        string Message,
+        bool Retryable,
+        bool Uncertain,
+        string Cursor
+    ) Safe(string operation, DataSet request)
+    {
+        // A transport exception leaves the outcome unknown.
+        try
+        {
+            return invoke(operation, request);
+        }
+        catch (Exception cause)
+        {
+            return (
+                null,
+                "",
+                false,
+                Convert.ToString(cause.Data["LogLib.Code"] ?? "TRANSPORT_FAILURE"),
+                cause.Message,
+                false,
+                true,
+                ""
+            );
+        }
+    }
+    // Sliding-retention touch. With Ferry metadata recovery each touch carries its own
+    // Request.OperationId. An uncertain reply is observed once with metadata.status
+    // under the same ID and closed when settled. A touch is never replayed.
+    DataSet Touch(string path)
+    {
+        var outcome = new DataSet("Touch");
+        var row = outcome.Tables.Add("Touch");
+        foreach (var name in new[] { "Status", "OperationId", "ProviderCode", "RecoveryCode" })
+            row.Columns.Add(name, typeof(string));
+        row.Columns.Add("Uncertain", typeof(bool));
+        string operationId = MetadataRecoveryVersion(invoke, plugin) >= 1 ? Guid.NewGuid().ToString("N") : "";
+        var request = OperationRequest(path, "updateMetadata", operationId);
+        // "ten-minute" in this note must change with Limit("CacheSeconds").
+        request.Tables.Add(
+            StorageRequest("Patch__Provider", "Note", "LogLib accepted snapshot; ten-minute sliding cache.")
+                .Tables[0]
+                .Copy()
+        );
+        var reply = Safe("updateMetadata", request);
+        string status = "complete",
+            recovery = "";
+        if (!reply.Success)
+        {
+            if (reply.Code == "NOT_FOUND")
+                status = "missing";
+            else if (!reply.Uncertain)
+                status = "failed";
+            else if (operationId.Length == 0)
+                status = "unknown";
+            else
+            {
+                var observed = Safe("plugin.call", OperationRequest(path, "metadata.status", operationId));
+                string receipt =
+                    observed.Success
+                    && observed.Data != null
+                    && observed.Data.Tables.Contains("Result")
+                    && observed.Data.Tables["Result"].Rows.Count == 1
+                        ? Text(observed.Data.Tables["Result"].Rows[0], "MetadataReceipt__Status")
+                        : "";
+                if (!observed.Success)
+                    recovery = observed.Code;
+                status = receipt == "complete" || receipt == "notCommitted" ? receipt : "unknown";
+                if (status != "unknown")
+                {
+                    var closed = Safe("plugin.call", OperationRequest(path, "metadata.close", operationId));
+                    if (!closed.Success)
+                        recovery = closed.Code;
+                }
+            }
+        }
+        row.Rows.Add(
+            status,
+            operationId,
+            reply.Success ? "" : reply.Code,
+            recovery,
+            !reply.Success && reply.Uncertain && status == "unknown"
+        );
+        return outcome;
+    }
+    DataSet Maintain(string operation, string path)
+    {
+        if (
+            operation != "inventory"
+            || !Regex.IsMatch(path, @"^LogLibCache/[a-f0-9]{64}/sources(?:/[a-f0-9]{64}/[a-f0-9]{64})?$")
+        )
+            CheckPath(path);
+        if (operation == "touch")
+            return Touch(path);
+        string op = operation == "inventory" ? "list" : operation;
+        var request = FerryRequest(plugin, "UserData", path, op, "", 0, 0);
+        if (operation == "inventory")
+        {
+            // Page size is an operating default, not a cap: every page is read until the
+            // provider stops returning a cursor. Ferry's own Sandbox page size is unbounded.
+            return ListCacheInventory(invoke, op, request);
+        }
+        var reply = invoke(op, request);
+        if (!reply.Success)
+        {
+            if (reply.Code == "NOT_FOUND" && operation == "delete")
+            {
+                SavedMetadata(path, null, null, true);
+                return new DataSet();
+            }
+            if (reply.Code == "NOT_FOUND" && operation == "stat")
+                return new DataSet();
+            var error = Failure("STORAGE_FAILURE", "Cache maintenance failed: " + reply.Code);
+            error.Data["LogLib.ProviderCode"] = reply.Code;
+            error.Data["LogLib.Uncertain"] = reply.Uncertain;
+            error.Data["LogLib.Retryable"] = reply.Retryable;
+            throw error;
+        }
+        if (operation == "delete")
+            SavedMetadata(path, null, null, true);
+        return reply.Data;
+    }
+    DataSet ReadRange(string path, long offset, int length)
+    {
+        CheckPath(path);
+        // Same read bound as Read above.
+        return ReadFerryArtifact(
+            invoke,
+            plugin,
+            "UserData",
+            path,
+            Limit("CacheEntryBytes") + Limit("MaxFileBytes") + 1048576,
+            false,
+            offset,
+            length
+        );
+    }
+    DataTable Pending()
+    {
+        var rows = pending.Copy();
+        pending.Clear();
+        return rows;
+    }
+    return (Read, Write, Maintain, ReadRange, Pending);
+}
+// Readers share a source lease; only retirement/deletion needs exclusive access.
+// Registry entries live exactly as long as holders/waiters. Reader admission depends
+// only on the source lease. Cross-worker fences still apply.
+Action StorageLease(string principal, string source, bool exclusive)
+{
+    var fresh = Tuple.Create(new object(), new Dictionary<string, Tuple<ReaderWriterLockSlim, int>>());
+    var registry =
+        (Tuple<object, Dictionary<string, Tuple<ReaderWriterLockSlim, int>>>)(
+            MemoryCache.Default.AddOrGetExisting(
+                "LogLib.storage.leases.v2",
+                fresh,
+                new CacheItemPolicy { Priority = CacheItemPriority.NotRemovable }
+            ) ?? fresh
+        );
+    string key = HashText(principal + "\n" + source);
+    ReaderWriterLockSlim gate;
+    lock (registry.Item1)
+    {
+        Tuple<ReaderWriterLockSlim, int> entry;
+        if (registry.Item2.TryGetValue(key, out entry))
+            registry.Item2[key] = Tuple.Create(entry.Item1, entry.Item2 + 1);
+        else
+        {
+            entry = Tuple.Create(new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion), 1);
+            registry.Item2.Add(key, entry);
+        }
+        gate = entry.Item1;
+    }
+    void ReleaseReference()
+    {
+        lock (registry.Item1)
+        {
+            var entry = registry.Item2[key];
+            if (entry.Item2 == 1)
+            {
+                registry.Item2.Remove(key);
+                gate.Dispose();
+            }
+            else
+                registry.Item2[key] = Tuple.Create(gate, entry.Item2 - 1);
+        }
+    }
+    // A reader waits at most WaitMilliseconds for a retiring writer, then reports BUSY
+    // instead of holding the request (and its database connection) indefinitely.
+    bool entered = false;
+    try
+    {
+        if (exclusive)
+            entered = !gate.IsReadLockHeld && gate.TryEnterWriteLock(0);
+        else
+            entered = gate.TryEnterReadLock((int)Limit("WaitMilliseconds"));
+    }
+    catch
+    {
+        ReleaseReference();
+        throw;
+    }
+    if (!entered)
+    {
+        ReleaseReference();
+        if (exclusive)
+            return null;
+        var busy = Failure("BUSY", "This source is being retired by another request. Try again shortly.");
+        busy.Data["LogLib.LockWait"] = true;
+        throw busy;
+    }
+    return () =>
+    {
+        try
+        {
+            if (exclusive)
+                gate.ExitWriteLock();
+            else
+                gate.ExitReadLock();
+        }
+        finally
+        {
+            ReleaseReference();
+        }
+    };
+}
+// Saved-snapshot owner: this server plus its IIS site. The application's physical path and
+// IIS application pool identify the site and stay the same across app-pool recycles, so a
+// recycled worker owns, and can delete, its earlier snapshots. Another server is a different owner: cross-server deletion stays disabled.
+// Owners with any other identity are orphans; PurgeLogCache removes them.
+string StorageWorker()
+{
+    string site =
+        (AppDomain.CurrentDomain.BaseDirectory ?? "").ToUpperInvariant()
+        + "\n"
+        + (Environment.GetEnvironmentVariable("APP_POOL_ID") ?? "");
+    return Environment.MachineName + "/" + HashText(site).Substring(0, 32) + "/host-v3";
+}
+// The site hash alone, for diagnostics returned to callers; never the machine name.
+string StorageWorkerId()
+{
+    return StorageWorker().Split('/')[1];
+}
+string SnapshotWorker(DataSet artifact)
+{
+    return artifact == null ? null : (string)StorageJson(StorageBytes(artifact))["worker"];
+}
+// Read-only last use of a saved snapshot: Ferry's metadata edit time, else publication
+// time, of source.bin (owner.json when the source was never saved). Null when neither exists.
+DateTime? SavedLastUse(string root, Func<string, string, DataSet> maintain)
+{
+    var stat = maintain("stat", root + "source.bin");
+    if (!stat.Tables.Contains("Files") || stat.Tables["Files"].Rows.Count == 0)
+        stat = maintain("stat", root + "owner.json");
+    if (!stat.Tables.Contains("Files") || stat.Tables["Files"].Rows.Count == 0)
+        return null;
+    var file = stat.Tables["Files"].Rows[0];
+    DateTime used;
+    string updated = Text(file, "Provider__MetadataUpdatedAt"),
+        published = Text(file, "Provider__PublishedAt");
+    // Without Ferry's timestamps the age is unknown: the saved copy is unavailable (not
+    // corrupt). Callers report it and read the source; nothing is deleted on that basis.
+    if (
+        !DateTime.TryParse(
+            updated.Length > 0 ? updated : published,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out used
+        )
+    )
+    {
+        var unknown = Failure(
+            "STORAGE_FAILURE",
+            "Ferry reported no publication or metadata time for the saved copy, so its age is unknown."
+        );
+        unknown.Data["LogLib.ProviderCode"] = "TIMESTAMP_UNAVAILABLE";
+        throw unknown;
+    }
+    return used;
+}
+// Snapshot states: "missing" (nothing saved), "fresh" (reusable), "expired" (deleted now),
+// "retained" (expired but kept: deletion is busy, another server or an orphaned owner holds
+// it, or the listing was incomplete). Only "fresh" may be reused or touched.
+// Hosts without maintenance cannot enforce the lifetime and report "fresh".
+string SavedStateAt(DateTime? used)
+{
+    if (!used.HasValue)
+        return "missing";
+    return DateTime.UtcNow - used.Value < TimeSpan.FromSeconds(Limit("CacheSeconds")) ? "fresh" : "expired";
+}
+string ExpireSavedSnapshot(
+    string principal,
+    string id,
+    string hash,
+    Func<string, DataSet> read,
+    Func<string, string, DataSet> maintain,
+    Action<string, byte[], string> write = null,
+    string knownState = null
+)
+{
+    string state = knownState
+        ?? (maintain == null ? "fresh" : SavedStateAt(SavedLastUse(StorageRoot(principal, id, hash), maintain)));
+    if (state != "expired")
+        return state;
+    if (write == null)
+        return "retained";
+    var release = StorageLease(principal, id, true);
+    if (release == null)
+        return "retained";
+    try
+    {
+        // The expiry was decided before the exclusive lease; a reader may have renewed the
+        // snapshot since. Recheck under the lease, as sweep and purge do. An age that
+        // cannot be read now is "unavailable": neither reused nor deleted.
+        if (maintain != null)
+        {
+            DateTime? used;
+            try
+            {
+                used = SavedLastUse(StorageRoot(principal, id, hash), maintain);
+            }
+            catch (Exception error)
+                when (Convert.ToString(error.Data["LogLib.ProviderCode"]) == "TIMESTAMP_UNAVAILABLE")
+            {
+                return "unavailable";
+            }
+            if (SavedStateAt(used) == "fresh")
+                return "fresh";
+        }
+        return RetireSavedSnapshot(principal, id, hash, read, maintain, write, false) == "deleted"
+            ? "expired"
+            : "retained";
+    }
+    finally
+    {
+        release();
+    }
+}
+// Deletes one snapshot under the caller's exclusive source lease. Ownership is checked
+// before anything is written. Returns "deleted", "foreign" (another owner) or "incomplete".
+// Order: complete.json, data and markers, owner.json, retiring.json last, so an
+// interruption leaves the retiring fence and its owner able to resume.
+string RetireSavedSnapshot(
+    string principal,
+    string id,
+    string hash,
+    Func<string, DataSet> read,
+    Func<string, string, DataSet> maintain,
+    Action<string, byte[], string> write,
+    bool purge
+)
+{
+    string root = StorageRoot(principal, id, hash),
+        me = StorageWorker();
+    var inventory = maintain("inventory", root.TrimEnd('/'));
+    if (inventory.ExtendedProperties["Incomplete"] is bool && (bool)inventory.ExtendedProperties["Incomplete"])
+        return "incomplete";
+    var paths = inventory.Tables.Contains("Files")
+        ? inventory.Tables["Files"].AsEnumerable().Select(x => Text(x, "Location__Path")).ToArray()
+        : new string[0];
+    if (paths.Any(p => !p.StartsWith(root, StringComparison.Ordinal)))
+        throw Failure("INTEGRITY_FAILURE", "Cache cleanup inventory escaped its owned snapshot.");
+    if (paths.Length == 0)
+        return "deleted";
+    var retiring = paths.Contains(root + "retiring.json") ? read(root + "retiring.json") : null;
+    var owner = paths.Contains(root + "owner.json") ? CurrentMetadata(root + "owner.json", read, maintain) : null;
+    bool mine = owner != null ? SnapshotWorker(owner) == me : retiring != null && SnapshotWorker(retiring) == me;
+    if (!purge && (!mine || paths.Any(p => p.Contains("/foreign-"))))
+        return "foreign"; // Cross-server automatic deletion is disabled.
+    if (retiring == null)
+        StorageCommit(
+            root + "retiring.json",
+            StorageEncode(
+                new Newtonsoft.Json.Linq.JObject
+                {
+                    ["worker"] = me,
+                    ["atUtc"] = DateTime.UtcNow,
+                    ["purge"] = purge
+                }
+            ),
+            write,
+            read
+        );
+    foreach (
+        string path in paths
+            .Where(p => p != root + "retiring.json")
+            .OrderBy(p =>
+                p.EndsWith("/complete.json", StringComparison.Ordinal) ? 0
+                : p == root + "owner.json" ? 2
+                : 1
+            )
+    )
+    {
+        maintain("delete", path);
+        SavedMetadata(path, null, null, true);
+    }
+    maintain("delete", root + "retiring.json");
+    return "deleted";
+}
+// Last known use of a saved snapshot on this server, from a stat, a save or a touch.
+// It lives exactly as long as the snapshot's own lifetime from that use.
+void RememberSnapshotUse(string principal, string id, string hash, DateTime used)
+{
+    MemoryCache.Default.Set(
+        "LogLib.touch.v1:" + HashText(StorageRoot(principal, id, hash)),
+        used,
+        new DateTimeOffset(DateTime.SpecifyKind(used, DateTimeKind.Utc)).AddSeconds(Limit("CacheSeconds"))
+    );
+}
+// Sliding retention, at most one touch per snapshot per half lifetime (five minutes). Each
+// touch leaves a permanent Ferry metadata record and costs a metadata write, so a touch on
+// every request is not affordable. A successful touch needs no metadata.close (close only
+// drops the stored copy of the note); only uncertain touches are observed and closed. A
+// snapshot therefore stays saved for between five and ten minutes after its last use. A
+// snapshot whose last use is unknown or past its lifetime is never extended. Returns
+// ErrorData rows for any touch that did not definitely complete, and a short note for the
+// cache receipt.
+(DataTable Errors, string Note) TouchSnapshot(
+    string principal,
+    string id,
+    string hash,
+    Func<string, string, DataSet> maintain,
+    DateTime? lastUse
+)
+{
+    var errors = NewTable("ErrorData");
+    if (maintain == null)
+        return (errors, "");
+    string root = StorageRoot(principal, id, hash);
+    var remembered = MemoryCache.Default.Get("LogLib.touch.v1:" + HashText(root));
+    // A stat taken by this request is authoritative (it includes other servers' touches);
+    // the remembered use stands in only when no stat was taken.
+    DateTime? known = lastUse;
+    if (!known.HasValue && remembered is DateTime)
+        known = (DateTime)remembered;
+    var lifetime = TimeSpan.FromSeconds(Limit("CacheSeconds"));
+    if (!known.HasValue || DateTime.UtcNow - known.Value >= lifetime)
+        return (errors, "Saved copy was not extended: its last use is unknown or past its lifetime.");
+    if (DateTime.UtcNow - known.Value < TimeSpan.FromTicks(lifetime.Ticks / 2))
+    {
+        RememberSnapshotUse(principal, id, hash, known.Value);
+        return (errors, "");
+    }
+    // Claim the touch slot atomically, so concurrent requests on this server make one
+    // touch (one permanent Ferry record), not one each. The claim lasts half the lifetime.
+    if (
+        MemoryCache.Default.AddOrGetExisting(
+            "LogLib.touch.claim.v1:" + HashText(root),
+            DateTime.UtcNow,
+            DateTimeOffset.UtcNow.Add(TimeSpan.FromTicks(lifetime.Ticks / 2))
+        ) != null
+    )
+        return (errors, "");
+    DataRow outcome = null;
+    try
+    {
+        var result = maintain("touch", root + "source.bin");
+        if (result != null && result.Tables.Contains("Touch") && result.Tables["Touch"].Rows.Count == 1)
+            outcome = result.Tables["Touch"].Rows[0];
+    }
+    catch (Exception error)
+    {
+        AddErrorRow(
+            errors,
+            id,
+            "Retention",
+            Flag(error, "LogLib.Uncertain") ? "RETENTION_UNCERTAIN" : "RETENTION_FAILED",
+            error,
+            "The saved copy's lifetime was not extended; the current result is unaffected."
+        );
+        return (errors, "Lifetime extension failed.");
+    }
+    string status = outcome == null ? "complete" : Text(outcome, "Status");
+    if (status == "complete")
+    {
+        RememberSnapshotUse(principal, id, hash, DateTime.UtcNow);
+        return (errors, "Saved copy lifetime extended.");
+    }
+    if (status == "missing")
+        return (errors, "Saved copy no longer exists; it was not extended.");
+    bool uncertain = status == "unknown";
+    errors.Rows.Add(
+        id,
+        "Retention",
+        uncertain ? "RETENTION_UNCERTAIN" : "RETENTION_FAILED",
+        NullText(Text(outcome, "ProviderCode").Length > 0 ? Text(outcome, "ProviderCode") : null),
+        uncertain
+            ? "The saved copy's lifetime extension has an unknown outcome. It was not replayed; Ferry's operation record keeps this ID."
+            : "The saved copy's lifetime was not extended; the current result is unaffected.",
+        false,
+        uncertain,
+        NullText(Text(outcome, "RecoveryCode").Length > 0 ? Text(outcome, "RecoveryCode") : null),
+        NullText(Text(outcome, "OperationId").Length > 0 ? Text(outcome, "OperationId") : null)
+    );
+    return (errors, uncertain ? "Lifetime extension outcome unknown." : "Lifetime extension failed.");
+}
+bool EnterSavedSnapshot(
+    string principal,
+    string id,
+    string hash,
+    Func<string, DataSet> read,
+    Action<string, byte[], string> write,
+    Func<string, string, DataSet> maintain = null
+)
+{
+    string root = StorageRoot(principal, id, hash);
+    // The retiring fence wins over everything else, including a missing owner left by an
+    // interrupted deletion.
+    if (read(root + "retiring.json") != null)
+        return false;
+    var owner = CurrentMetadata(root + "owner.json", read, maintain);
+    if (owner == null)
+        return true;
+    if (SnapshotWorker(owner) != StorageWorker())
+    {
+        // Publish a permanent cross-server marker before using the generation.
+        // Lazy deletion checks these markers before deleting anything.
+        if (write == null)
+            return false;
+        string path = root + "foreign-" + HashText(StorageWorker()) + ".json";
+        if (read(path) == null)
+            StorageCommit(
+                path,
+                StorageEncode(new Newtonsoft.Json.Linq.JObject { ["worker"] = StorageWorker() }),
+                write,
+                read
+            );
+    }
+    return true;
+}
+// Age recheck under the exclusive lease: another request may have extended the snapshot
+// after the listing was taken. Unknown age (no timestamps) is never "expired".
+bool StillExpired(string principal, string id, string hash, Func<string, string, DataSet> maintain)
+{
+    DateTime? used;
+    try
+    {
+        used = SavedLastUse(StorageRoot(principal, id, hash), maintain);
+    }
+    catch (Exception error) when (Convert.ToString(error.Data["LogLib.ProviderCode"]) == "TIMESTAMP_UNAVAILABLE")
+    {
+        return false;
+    }
+    return !used.HasValue || SavedStateAt(used) == "expired";
+}
+bool Untimed(Tuple<DateTime, bool> snapshot)
+{
+    return snapshot.Item1 == DateTime.MinValue;
+}
+bool DueForCleanup(Tuple<DateTime, bool> snapshot)
+{
+    return snapshot.Item2
+        || !Untimed(snapshot) && DateTime.UtcNow - snapshot.Item1 >= TimeSpan.FromSeconds(Limit("CacheSeconds"));
+}
+// Saved snapshots of one principal, keyed "sourceId/contentHash", with their last use and
+// whether a retiring fence remains from an interrupted deletion. A snapshot whose source
+// and owner carry no Ferry timestamp keeps DateTime.MinValue and is "untimed": its age is
+// unknown, so automatic cleanup and purge never treat it as expired.
+Dictionary<string, Tuple<DateTime, bool>> SavedSnapshots(string principal, DataSet inventory)
+{
+    string prefix = "LogLibCache/" + HashText(principal) + "/sources/";
+    var snapshots = new Dictionary<string, Tuple<DateTime, bool>>();
+    if (!inventory.Tables.Contains("Files"))
+        return snapshots;
+    foreach (DataRow file in inventory.Tables["Files"].Rows)
+    {
+        string path = Text(file, "Location__Path");
+        if (!path.StartsWith(prefix, StringComparison.Ordinal))
+            throw Failure("INTEGRITY_FAILURE", "Cache inventory escaped the current principal.");
+        string[] parts = path.Substring(prefix.Length).Split('/');
+        if (parts.Length < 3 || !ValidHash(parts[0]) || !ValidHash(parts[1]))
+            continue;
+        string identity = parts[0] + "/" + parts[1];
+        DateTime used = DateTime.MinValue;
+        string value = Text(file, "Provider__MetadataUpdatedAt");
+        if (value.Length == 0)
+            value = Text(file, "Provider__PublishedAt");
+        bool timed =
+            parts.Length == 3
+            && (parts[2] == "source.bin" || parts[2] == "owner.json")
+            && DateTime.TryParse(
+                value,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out used
+            );
+        bool retiring = parts.Length == 3 && parts[2] == "retiring.json";
+        Tuple<DateTime, bool> known;
+        snapshots.TryGetValue(identity, out known);
+        snapshots[identity] = Tuple.Create(
+            timed && (known == null || used > known.Item1) ? used
+                : known == null ? DateTime.MinValue
+                : known.Item1,
+            retiring || known != null && known.Item2
+        );
+    }
+    return snapshots;
+}
+// Lazy cleanup, triggered by work, never by a timer. One failing snapshot is reported and
+// skipped; it cannot stop cleanup. Snapshots this server may not delete are remembered so
+// they do not use up the per-request candidate budget.
+void SweepSavedCache(
+    string principal,
+    Func<string, DataSet> read,
+    Action<string, byte[], string> write,
+    Func<string, string, DataSet> maintain,
+    Action<string, Exception> report = null
+)
+{
+    if (read == null || write == null || maintain == null)
+        return;
+    var release = StorageLease(principal, "lazy-sweep", true);
+    if (release == null)
+        return;
+    string key = "LogLib.sweep.v1:" + HashText(principal),
+        skipKey = "LogLib.sweep.retained.v1:" + HashText(principal);
+    try
+    {
+        var last = MemoryCache.Default.Get(key);
+        // Throttle: one sweep per principal per minute on this server. A sweep lists every
+        // saved file for the principal; the minute keeps that listing off every request.
+        // Not a retention lifetime. Operating default.
+        if (last is DateTime && DateTime.UtcNow - (DateTime)last < TimeSpan.FromMinutes(1))
+            return;
+        var skip = MemoryCache.Default.Get(skipKey) as HashSet<string> ?? new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            var snapshots = SavedSnapshots(
+                principal,
+                maintain("inventory", "LogLibCache/" + HashText(principal) + "/sources")
+            );
+            var due = snapshots
+                .Where(s => !skip.Contains(s.Key) && DueForCleanup(s.Value))
+                .OrderBy(s => s.Value.Item1)
+                .Take((int)Limit("CleanupCandidates"))
+                .ToArray();
+            foreach (var snapshot in due)
+            {
+                var ids = snapshot.Key.Split('/');
+                try
+                {
+                    var lease = StorageLease(principal, ids[0], true);
+                    if (lease == null)
+                        continue;
+                    try
+                    {
+                        if (
+                            (snapshot.Value.Item2 || StillExpired(principal, ids[0], ids[1], maintain))
+                            && RetireSavedSnapshot(principal, ids[0], ids[1], read, maintain, write, false) == "foreign"
+                        )
+                            lock (skip)
+                                skip.Add(snapshot.Key);
+                    }
+                    finally
+                    {
+                        lease();
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (report != null)
+                        report(ids[0], error);
+                }
+            }
+        }
+        finally
+        {
+            MemoryCache.Default.Set(key, DateTime.UtcNow, DateTimeOffset.UtcNow.AddSeconds(Limit("CacheSeconds")));
+            MemoryCache.Default.Set(
+                skipKey,
+                skip,
+                new CacheItemPolicy { SlidingExpiration = TimeSpan.FromSeconds(Limit("CacheSeconds")) }
+            );
+        }
+    }
+    finally
+    {
+        release();
+    }
+}
+byte[] StorageBytes(DataSet artifact, string expectedHash = "")
+{
+    var row = Single(artifact, "Acquisition");
+    if (expectedHash.Length > 0 && Text(row, "ContentSha256") != expectedHash)
+        throw Failure("INTEGRITY_FAILURE", "Saved artifact content identity differs.");
+    if (Text(row, "CleanupCode").Length > 0)
+        throw Failure("STORAGE_FAILURE", "Saved artifact was read but snapshot cleanup failed.");
+    return (byte[])row["Bytes"];
+}
+// Manifests are LogLib's own small JSON documents; 1 MiB is far above any it writes and
+// refuses a corrupt or substituted one before parsing. Operating default (docs/LOGLIB-LIMITS.md).
+Newtonsoft.Json.Linq.JObject StorageJson(byte[] bytes)
+{
+    if (bytes.Length > 1048576)
+        throw Failure("INTEGRITY_FAILURE", "Saved manifest exceeds its metadata budget.");
+    try
+    {
+        return Newtonsoft.Json.Linq.JObject.Parse(new UTF8Encoding(false, true).GetString(bytes));
+    }
+    catch (Exception)
+    {
+        throw Failure("INTEGRITY_FAILURE", "Saved manifest is malformed.");
+    }
+}
+byte[] StorageEncode(Newtonsoft.Json.Linq.JObject value)
+{
+    return new UTF8Encoding(false, true).GetBytes(value.ToString(Newtonsoft.Json.Formatting.None));
+}
+// Data containers are published before their deterministic completion pointer.
+// A competing writer may win that pointer, but only after its data is complete.
+void StorageCommit(string path, byte[] bytes, Action<string, byte[], string> write, Func<string, DataSet> read)
+{
+    string digest = Digest(bytes);
+    try
+    {
+        write(path, bytes, digest);
+        if (!path.EndsWith("retiring.json"))
+            SavedMetadata(
+                path,
+                read,
+                StorageRequest("Acquisition", "Bytes", bytes, "ContentSha256", digest, "CleanupCode", "")
+            );
+    }
+    catch (Exception error)
+    {
+        string code = Convert.ToString(error.Data["LogLib.ProviderCode"]);
+        if (
+            (code != "ALREADY_EXISTS" && code != "CONFLICT" && code != "DESTINATION_EXISTS")
+            || Flag(error, "LogLib.Uncertain")
+        )
+            throw;
+        var winner = read(path);
+        if (winner == null)
+            throw; // A missing destination never proves a winner.
+        if (!path.EndsWith("retiring.json"))
+            SavedMetadata(path, read, winner);
+    }
+}
+DataSet LoadSavedExpansion(
+    string principal,
+    string id,
+    string hash,
+    Func<string, DataSet> read,
+    Func<string, long, int, DataSet> readRange = null,
+    int wantedFirst = 1,
+    int wantedLast = Int32.MaxValue
+)
+{
+    string root = StorageRoot(principal, id, hash),
+        format = StorageFormat();
+    var pointer = SavedMetadata(root + format + "/complete.json", read);
+    if (pointer == null)
+        return null;
+    var manifest = StorageJson(StorageBytes(pointer));
+    if (
+        (string)manifest["format"] != format
+        || (string)manifest["sourceId"] != id
+        || (string)manifest["contentHash"] != hash
+        || (bool?)manifest["complete"] != true
+    )
+        throw Failure("INTEGRITY_FAILURE", "Saved expansion manifest identity or completion differs.");
+    string generation = (string)manifest["generation"],
+        artifactHash = (string)manifest["artifactHash"];
+    if (generation == null || !Regex.IsMatch(generation, "^[a-f0-9]{32}$") || !ValidHash(artifactHash))
+        throw Failure("INTEGRITY_FAILURE", "Invalid saved generation identity.");
+    long artifactLength = (long?)manifest["artifactBytes"] ?? -1;
+    if (artifactLength < 0 || artifactLength > Limit("CacheEntryBytes"))
+        throw Failure("INTEGRITY_FAILURE", "Saved expansion size is outside its prepared-artifact budget.");
+    var model = NewSet("Schema", "File", "ParseCoverage");
+    foreach (DataTable table in model.Tables)
+    {
+        var values = manifest[table.TableName] as Newtonsoft.Json.Linq.JArray;
+        if (values == null || values.Count != table.Columns.Count)
+            throw Failure("INTEGRITY_FAILURE", "Saved metadata shape differs.");
+        var row = table.NewRow();
+        foreach (DataColumn column in table.Columns)
+            row[column] =
+                values[column.Ordinal].Type == Newtonsoft.Json.Linq.JTokenType.Null
+                    ? (object)DBNull.Value
+                    : values[column.Ordinal].ToObject(column.DataType);
+        table.Rows.Add(row);
+    }
+    if (
+        !(bool)Single(model, "Schema")["Complete"]
+        || !(bool)Single(model, "ParseCoverage")["Complete"]
+        || Text(Single(model, "File"), "SourceId") != id
+        || Text(Single(model, "File"), "ContentSha256") != hash
+    )
+        throw Failure("INTEGRITY_FAILURE", "Saved parsed identity or coverage differs.");
+    long sourceBytes = (long?)manifest["sourceBytes"] ?? -1;
+    if (sourceBytes < 0 || sourceBytes > Limit("MaxFileBytes"))
+        throw Failure("INTEGRITY_FAILURE", "Invalid saved source size.");
+    var snapshot = model.Tables.Add("Snapshot");
+    snapshot.Columns.Add("ByteLength", typeof(long));
+    snapshot.Rows.Add(sourceBytes);
+    var batches = model.Tables.Add("ExpandedBatches");
+    batches.Columns.Add("First", typeof(int));
+    batches.Columns.Add("Last", typeof(int));
+    batches.Columns.Add("Data", typeof(byte[]));
+    var directory = manifest["batches"] as Newtonsoft.Json.Linq.JArray;
+    if (directory == null)
+        throw Failure("INTEGRITY_FAILURE", "Missing saved batch directory.");
+    long offset = 0;
+    int ordinal = 1;
+    long windowStart = -1,
+        windowEnd = 0;
+    foreach (var batch in directory)
+    {
+        int first = (int?)batch["first"] ?? -1,
+            last = (int?)batch["last"] ?? -1,
+            length = (int?)batch["length"] ?? -1;
+        if (
+            first != ordinal
+            || last < first
+            || length < 1
+            || (long?)batch["offset"] != offset
+            || length > artifactLength - offset
+        )
+            throw Failure("INTEGRITY_FAILURE", "Saved batch directory has a gap or invalid range.");
+        if (last >= wantedFirst && first <= wantedLast)
+        {
+            if (windowStart < 0)
+                windowStart = offset;
+            windowEnd = offset + length;
+        }
+        offset += length;
+        ordinal = checked(last + 1);
+    }
+    if (offset != artifactLength || ordinal - 1 != (int)Single(model, "ParseCoverage")["Records"])
+        throw Failure("INTEGRITY_FAILURE", "Saved expansion coverage is incomplete.");
+    bool selective = readRange != null && (wantedFirst != 1 || wantedLast != Int32.MaxValue);
+    string artifactPath = root + format + "/" + generation + "/expansion.bin";
+    if (windowStart >= 0 || !selective)
+    {
+        var artifact = selective
+            ? readRange(artifactPath, windowStart, checked((int)(windowEnd - windowStart)))
+            : read(artifactPath);
+        if (artifact == null)
+            return null;
+        var bytes = StorageBytes(artifact, artifactHash);
+        long baseOffset = selective ? windowStart : 0;
+        if (bytes.LongLength != (selective ? windowEnd - windowStart : artifactLength))
+            throw Failure("INTEGRITY_FAILURE", "Saved expansion window size differs.");
+        foreach (var batch in directory)
+        {
+            int first = (int)batch["first"],
+                last = (int)batch["last"],
+                length = (int)batch["length"];
+            if (selective && (last < wantedFirst || first > wantedLast))
+                continue;
+            var payload = new byte[length];
+            Buffer.BlockCopy(bytes, checked((int)((long)batch["offset"] - baseOffset)), payload, 0, length);
+            batches.Rows.Add(first, last, payload);
+        }
+    }
+    model.ExtendedProperties["Selective"] = selective;
+    return model;
+}
+byte[] LoadSavedSource(string principal, string id, string hash, Func<string, DataSet> read)
+{
+    var artifact = read(StorageRoot(principal, id, hash) + "source.bin");
+    return artifact == null ? null : StorageBytes(artifact, hash);
+}
+void SaveSnapshot(
+    string principal,
+    string id,
+    string hash,
+    byte[] source,
+    DataSet expansion,
+    Func<string, DataSet> read,
+    Action<string, byte[], string> write,
+    Func<string, DataSet> stat = null
+)
+{
+    if (
+        !(bool)Single(expansion, "Schema")["Complete"]
+        || !(bool)Single(expansion, "ParseCoverage")["Complete"]
+        || Convert.ToInt64(Single(expansion, "File")["AccountedBytes"]) > Limit("CacheEntryBytes")
+    )
+        throw Failure(
+            "LIMIT_REACHED",
+            "Expansion is incomplete or exceeds the prepared-artifact memory budget; full search remains available."
+        );
+    string root = StorageRoot(principal, id, hash),
+        format = StorageFormat();
+    if (read(root + "retiring.json") != null)
+        throw Failure("STORAGE_FAILURE", "Saved snapshot is being retired; it is saved again after cleanup finishes.");
+    // A completion manifest is published only after its data, so it alone proves the
+    // snapshot is saved. No need to reread the source or the expansion.
+    // Existence is checked against Ferry, never against this process's manifest cache.
+    Func<string, string, DataSet> current =
+        stat == null ? null : (Func<string, string, DataSet>)((operation, key) => stat(key));
+    var pointer = CurrentMetadata(root + format + "/complete.json", read, current);
+    if (pointer != null)
+    {
+        var saved = StorageJson(StorageBytes(pointer));
+        if (
+            (string)saved["format"] != format
+            || (string)saved["sourceId"] != id
+            || (string)saved["contentHash"] != hash
+            || (bool?)saved["complete"] != true
+        )
+            throw Failure("INTEGRITY_FAILURE", "Saved expansion manifest identity or completion differs.");
+        return;
+    }
+    if (CurrentMetadata(root + "owner.json", read, current) == null)
+        StorageCommit(
+            root + "owner.json",
+            StorageEncode(new Newtonsoft.Json.Linq.JObject { ["worker"] = StorageWorker() }),
+            write,
+            read
+        );
+    var existing = stat == null ? read(root + "source.bin") : null;
+    bool present = existing != null;
+    if (stat != null)
+    {
+        var facts = stat(root + "source.bin");
+        var file =
+            facts.Tables.Contains("Files") && facts.Tables["Files"].Rows.Count == 1
+                ? facts.Tables["Files"].Rows[0]
+                : null;
+        present = file != null;
+        // Ferry records the verified SHA-256 of each publication. Read the bytes only when
+        // that fact is missing.
+        if (
+            present && !String.Equals(Text(file, "Provider__PublishedSha256"), hash, StringComparison.OrdinalIgnoreCase)
+        )
+            existing = read(root + "source.bin");
+    }
+    if (!present)
+    {
+        try
+        {
+            write(root + "source.bin", source, hash);
+        }
+        catch (Exception error)
+        {
+            string code = Convert.ToString(error.Data["LogLib.ProviderCode"]);
+            if (
+                (code != "ALREADY_EXISTS" && code != "CONFLICT" && code != "DESTINATION_EXISTS")
+                || Flag(error, "LogLib.Uncertain")
+            )
+                throw;
+            existing = read(root + "source.bin");
+            if (existing == null)
+                throw;
+        }
+    }
+    if (existing != null)
+        StorageBytes(existing, hash);
+    string generation = Guid.NewGuid().ToString("N");
+    var directory = new Newtonsoft.Json.Linq.JArray();
+    byte[] packed;
+    using (var output = new MemoryStream())
+    {
+        foreach (DataRow batch in expansion.Tables["ExpandedBatches"].Rows)
+        {
+            var payload = (byte[])batch["Data"];
+            directory.Add(
+                new Newtonsoft.Json.Linq.JObject
+                {
+                    ["first"] = (int)batch["First"],
+                    ["last"] = (int)batch["Last"],
+                    ["offset"] = output.Position,
+                    ["length"] = payload.Length
+                }
+            );
+            output.Write(payload, 0, payload.Length);
+        }
+        packed = output.ToArray();
+    }
+    string artifactHash = Digest(packed);
+    write(root + format + "/" + generation + "/expansion.bin", packed, artifactHash);
+    var manifest = new Newtonsoft.Json.Linq.JObject
+    {
+        ["format"] = format,
+        ["sourceId"] = id,
+        ["contentHash"] = hash,
+        ["sourceBytes"] = source.LongLength,
+        ["generation"] = generation,
+        ["artifactHash"] = artifactHash,
+        ["artifactBytes"] = packed.LongLength,
+        ["complete"] = true,
+        ["createdUtc"] = DateTime.UtcNow,
+        ["batches"] = directory
+    };
+    foreach (string table in new[] { "Schema", "File", "ParseCoverage" })
+        manifest[table] = new Newtonsoft.Json.Linq.JArray(
+            Single(expansion, table)
+                .ItemArray.Select(x =>
+                    x == DBNull.Value
+                        ? Newtonsoft.Json.Linq.JValue.CreateNull()
+                        : Newtonsoft.Json.Linq.JToken.FromObject(x)
+                )
+        );
+    StorageCommit(root + format + "/complete.json", StorageEncode(manifest), write, read);
+}
